@@ -18,6 +18,7 @@ from card_engine import (
     RESOURCE_KEYS
 )
 
+MSG_ACK              = 0x00
 MSG_LOBBY_PRESENCE   = 0x01
 MSG_LOBBY_LEAVE      = 0x02
 MSG_LOBBY_START_VOTE = 0x03
@@ -46,6 +47,7 @@ MSG_GROUP_MESSAGE    = 0x19
 MSG_SPECTATOR_SYNC   = 0x20
 
 OPCODE_NAMES = {
+    0x00: "ACK",
     0x01: "LOBBY_PRESENCE", 0x02: "LOBBY_LEAVE", 0x03: "LOBBY_START_VOTE",
     0x04: "LOBBY_START_ACK", 0x05: "HELLO", 0x06: "HELLO_ACK",
     0x07: "SEED_COMMIT", 0x08: "SEED_REVEAL", 0x09: "RING_CONFIRM",
@@ -57,8 +59,12 @@ OPCODE_NAMES = {
     0x20: "SPECTATOR_SYNC"
 }
 
+LOBBY_OPCODES = {
+    MSG_LOBBY_PRESENCE, MSG_LOBBY_LEAVE, MSG_LOBBY_START_VOTE, MSG_LOBBY_START_ACK
+}
+
 UNRELIABLE_MESSAGES = {
-    MSG_LOBBY_PRESENCE, MSG_LOBBY_LEAVE, MSG_LOBBY_START_VOTE,
+    MSG_ACK, MSG_LOBBY_PRESENCE, MSG_LOBBY_LEAVE, MSG_LOBBY_START_VOTE,
     MSG_LOBBY_START_ACK, MSG_PING, MSG_PONG, MSG_DISCONNECT, MSG_SPECTATOR_SYNC
 }
 
@@ -69,6 +75,8 @@ HEADER_FORMAT = "!BBBB 16s H H I I"
 HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
 assert HEADER_SIZE == 32
 
+WINDOW_SIZE = 4             # RFC 6.1: up to 4 unacked messages in flight per channel
+T_ACK_DELAY = 0.050         # RFC 6.2 / 10: delayed bare ACK interval
 RTO_INIT = 0.200
 RTO_MAX = 3.200
 RETRY_MAX = 6
@@ -116,6 +124,7 @@ class Peer7WDNode:
         self.lobby_peer_id = os.urandom(16).hex()
         self.manifest_peer_id = 0xFFFF
 
+        self.state = "LOBBY_SEARCHING"
         self.lobby_roster: Dict[str, dict] = {}
         self.last_roster_change = time.time()
         self.seeking_start_time = time.time()
@@ -129,6 +138,10 @@ class Peer7WDNode:
 
         self.channel_seq: Dict[int, int] = {}
         self.channel_highest_ack: Dict[int, int] = {}
+        self.channel_next_expected_seq: Dict[int, int] = {}
+        self.channel_rx_buffer: Dict[int, Dict[int, Tuple[int, int, Tuple[str, int], dict]]] = {}
+        self.channel_send_queue: Dict[int, List[Tuple[int, dict]]] = {}
+        self.pending_ack_deadline: Dict[int, float] = {}
         self.unacked_packets: Dict[Tuple[int, int], dict] = {}
         self.channel_rto: Dict[int, float] = {}
         self.channel_rtt: Dict[int, float] = {}
@@ -237,10 +250,11 @@ class Peer7WDNode:
         print(f"       Payload: {json.dumps(payload)}")
 
     def pack_packet(self, opcode: int, payload: dict, seq: int = 0, ack: int = 0, flags: int = 0) -> bytes:
-        body = json.dumps(payload).encode("utf-8")
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8") if (payload or opcode != MSG_ACK) else b""
+        sender_pid = 0xFFFF if opcode in LOBBY_OPCODES else self.manifest_peer_id
         header = struct.pack(
             HEADER_FORMAT, 1, opcode, flags, 0, self.session_id,
-            self.manifest_peer_id, len(body), seq, ack
+            sender_pid, len(body), seq, ack
         )
         return header + body
 
@@ -252,9 +266,38 @@ class Peer7WDNode:
         )
         if ver != 1:
             raise ValueError(f"Unsupported protocol version {ver}")
+        if HEADER_SIZE + plen > len(data):
+            raise ValueError("Truncated payload")
         body_bytes = data[HEADER_SIZE:HEADER_SIZE + plen]
         payload = json.loads(body_bytes.decode("utf-8")) if plen > 0 else {}
+        if not isinstance(payload, dict):
+            raise ValueError("JSON payload must be an object")
         return opcode, flags, sender_pid, sess_id, plen, seq, ack, payload
+
+    def _flush_channel_queue_locked(self, target_pid: int) -> List[Tuple[bytes, Tuple[str, int], int, int, int, int, dict]]:
+        """RFC 6.1: emit queued reliable packets up to WINDOW_SIZE (4) in flight. Must hold state_lock."""
+        to_emit = []
+        if target_pid in self.failed_channels or target_pid not in self.manifest:
+            return to_emit
+        addr = self.manifest[target_pid]
+        queue = self.channel_send_queue.setdefault(target_pid, [])
+        in_flight = sum(1 for (tp, _s) in self.unacked_packets if tp == target_pid)
+        while queue and in_flight < WINDOW_SIZE:
+            opcode, payload = queue.pop(0)
+            cur_seq = self.channel_seq.get(target_pid, 1)
+            self.channel_seq[target_pid] = cur_seq + 1
+            ack_to_piggyback = self.channel_highest_ack.get(target_pid, 0)
+            flags = FLAG_ACK if ack_to_piggyback > 0 else 0
+            if ack_to_piggyback > 0:
+                self.pending_ack_deadline.pop(target_pid, None)
+            raw = self.pack_packet(opcode, payload, seq=cur_seq, ack=ack_to_piggyback, flags=flags)
+            self.unacked_packets[(target_pid, cur_seq)] = {
+                "raw": raw, "addr": addr, "target_pid": target_pid, "opcode": opcode,
+                "retries": 0, "last_sent": time.time(), "payload": payload, "seq": cur_seq
+            }
+            in_flight += 1
+            to_emit.append((raw, addr, opcode, cur_seq, ack_to_piggyback, flags, payload))
+        return to_emit
 
     def send_reliable(self, target_pid: int, opcode: int, payload: dict):
         # RFC 6.3: once a channel has failed (or the peer is DISCONNECTED) we MUST NOT resume delivery on it.
@@ -264,22 +307,14 @@ class Peer7WDNode:
             if opcode == MSG_HAND_PASS and target_pid not in self.disconnected_peers:
                 self.lost_passes.setdefault(target_pid, []).append(payload)   # keep it: may need re-routing on DISCONNECT
             return
-        addr = self.manifest[target_pid]
 
         with self.state_lock:
-            cur_seq = self.channel_seq.get(target_pid, 1)
-            self.channel_seq[target_pid] = cur_seq + 1
-            ack_to_piggyback = self.channel_highest_ack.get(target_pid, 0)
-            flags = FLAG_ACK if ack_to_piggyback > 0 else 0
+            self.channel_send_queue.setdefault(target_pid, []).append((opcode, payload))
+            to_emit = self._flush_channel_queue_locked(target_pid)
 
-            raw = self.pack_packet(opcode, payload, seq=cur_seq, ack=ack_to_piggyback, flags=flags)
-            self.unacked_packets[(target_pid, cur_seq)] = {
-                "raw": raw, "addr": addr, "target_pid": target_pid, "opcode": opcode,
-                "retries": 0, "last_sent": time.time(), "payload": payload, "seq": cur_seq
-            }
-
-        self._raw_send(raw, addr)
-        self.log("SENT", addr, opcode, cur_seq, ack_to_piggyback, flags, payload)
+        for raw, addr, op, cur_seq, ack_num, flags, pl in to_emit:
+            self._raw_send(raw, addr)
+            self.log("SENT", addr, op, cur_seq, ack_num, flags, pl)
 
     def send_unreliable(self, addr: Tuple[str, int], opcode: int, payload: dict, ack_target: int = 0):
         flags = FLAG_ACK if ack_target > 0 else 0
@@ -291,14 +326,14 @@ class Peer7WDNode:
         self.log("SENT", addr, opcode, 0, ack_target, flags, payload)
 
     def send_bare_ack(self, target_pid: int, ack_number: int):
-        if target_pid in self.manifest:
+        if target_pid in self.manifest and ack_number > 0:
             addr = self.manifest[target_pid]
-            raw = self.pack_packet(0, {}, seq=0, ack=ack_number, flags=FLAG_ACK)
+            raw = self.pack_packet(MSG_ACK, {}, seq=0, ack=ack_number, flags=FLAG_ACK)
             try:
                 self._raw_send(raw, addr)
             except Exception:
                 pass
-            self.log("SENT", addr, 0, 0, ack_number, FLAG_ACK, {})
+            self.log("SENT", addr, MSG_ACK, 0, ack_number, FLAG_ACK, {})
 
     def broadcast_mesh(self, opcode: int, payload: dict, reliable: bool = True):
         if self.spectator:
@@ -390,6 +425,7 @@ class Peer7WDNode:
         if self.aborted:
             return
         self.aborted = True
+        self.state = "ABORTED"
         print(f"\n[!] QUORUM LOST: fewer than {MIN_PLAYERS} live peers remain. Session ABORTED (RFC 11.1/11.3). Press Enter to exit.")
         self.announce_exit("QUORUM_LOST")
         self.running = False
@@ -402,6 +438,8 @@ class Peer7WDNode:
             lost_passes = list(self.lost_passes.pop(pid, []))
             with self.state_lock:
                 self.failed_channels.add(pid)
+                self.channel_send_queue.pop(pid, None)
+                self.pending_ack_deadline.pop(pid, None)
                 for key in sorted(k for k in self.unacked_packets if k[0] == pid):
                     item = self.unacked_packets[key]
                     if item["opcode"] == MSG_HAND_PASS:
@@ -693,8 +731,17 @@ class Peer7WDNode:
             to_resend = []
             to_exhaust = []
             newly_failed = []
+            bare_acks = []
 
             with self.state_lock:
+                # RFC 6.2: send delayed bare ACK after T_ACK_DELAY if nothing was piggybacked
+                for pid, deadline in list(self.pending_ack_deadline.items()):
+                    if now >= deadline:
+                        del self.pending_ack_deadline[pid]
+                        ack_num = self.channel_highest_ack.get(pid, 0)
+                        if ack_num > 0:
+                            bare_acks.append((pid, ack_num))
+
                 for (target_pid, seq), item in list(self.unacked_packets.items()):
                     rto = self.channel_rto.get(target_pid, RTO_INIT)
                     if now - item["last_sent"] >= rto:
@@ -703,7 +750,10 @@ class Peer7WDNode:
                             item["last_sent"] = now
                             new_rto = min(RTO_MAX, rto * 2.0)
                             self.channel_rto[target_pid] = new_rto
-                            to_resend.append(item)
+                            ack_num = self.channel_highest_ack.get(target_pid, 0)
+                            if ack_num > 0:
+                                self.pending_ack_deadline.pop(target_pid, None)
+                            to_resend.append((item, ack_num))
                         else:
                             to_exhaust.append(((target_pid, seq), item))
 
@@ -717,18 +767,24 @@ class Peer7WDNode:
                     if self.unacked_packets[key]["opcode"] == MSG_HAND_PASS:
                         self.lost_passes.setdefault(key[0], []).append(self.unacked_packets[key]["payload"])
                     del self.unacked_packets[key]
+                for tp in newly_failed:
+                    for op, pl in self.channel_send_queue.pop(tp, []):
+                        if op == MSG_HAND_PASS:
+                            self.lost_passes.setdefault(tp, []).append(pl)
 
-            for item in to_resend:
+            for pid, ack_num in bare_acks:
+                self.send_bare_ack(pid, ack_num)
+
+            for item, ack_num in to_resend:
+                flags = FLAG_RETRANSMIT | (FLAG_ACK if ack_num > 0 else 0)
                 raw_with_retx = self.pack_packet(
-                    item["opcode"], item["payload"], seq=item["seq"],
-                    ack=self.channel_highest_ack.get(item["target_pid"], 0),
-                    flags=FLAG_RETRANSMIT
+                    item["opcode"], item["payload"], seq=item["seq"], ack=ack_num, flags=flags
                 )
                 try:
                     self._raw_send(raw_with_retx, item["addr"])
                 except Exception:
                     pass
-                self.log("RETRY", item["addr"], item["opcode"], item["seq"], 0, FLAG_RETRANSMIT, item["payload"])
+                self.log("RETRY", item["addr"], item["opcode"], item["seq"], ack_num, flags, item["payload"])
 
             for tp in newly_failed:
                 try:
@@ -736,7 +792,7 @@ class Peer7WDNode:
                 except Exception as e:
                     print(f"[!] _on_channel_failed error: {type(e).__name__}: {e}")
 
-            time.sleep(0.02)
+            time.sleep(0.015)
 
     def _lobby_gossip_daemon(self):
         while self.running:
@@ -1585,98 +1641,151 @@ class Peer7WDNode:
             print(f"{seat_str:<10}: {pname:<10} | Built Structures: {b_cnt:2} | Wonder Stages: {w_st} | Coins: {c}")
         print("==========================================================\n")
 
+    def _dispatch_message(self, opcode: int, sender_pid: int, addr: Tuple[str, int], payload: dict):
+        if opcode == MSG_ACK:
+            return
+        if sender_pid in self.disconnected_peers and opcode != MSG_DISCONNECT:
+            return   # RFC 11.3: a peer marked DISCONNECTED is excluded from the session
+        if opcode in LOBBY_OPCODES:
+            self._handle_lobby_packet(opcode, payload, addr)
+            return
+        if not self.spectator and (not self.lobby_closed or sender_pid == 0xFFFF or sender_pid not in self.manifest):
+            return
+        if opcode == MSG_SPECTATOR_SYNC and self.spectator:
+            self.seating_order = payload.get("seating_order", [])
+            self.manifest_names = {int(k): v for k, v in payload.get("manifest_names", {}).items()}
+            self.all_wonders = {int(k): v for k, v in payload.get("all_wonders", {}).items()}
+            self.public_tableaus = {int(k): v for k, v in payload.get("public_tableaus", {}).items()}
+            self.current_age = payload.get("age", 1)
+            self.current_turn = payload.get("turn", 1)
+            self.lobby_closed = True
+            self.state = "DEALT"
+            print(f"\n[SPECTATOR] Synchronized with live game! (Age {self.current_age}, Turn {self.current_turn})")
+            self.print_spectator_dashboard()
+        elif opcode == MSG_HELLO and not self.spectator:
+            self.send_reliable(sender_pid, MSG_HELLO_ACK, {})
+        elif opcode == MSG_HELLO_ACK and not self.spectator:
+            with self._turn_lock:
+                self.hello_acks_received.add(sender_pid)
+            if sender_pid in self.manifest:
+                self.send_unreliable(self.manifest[sender_pid], MSG_PING, {"sent_at_ms": int(time.time() * 1000)})
+        elif opcode == MSG_PING and not self.spectator:
+            self.send_unreliable(addr, MSG_PONG, {"echo_sent_at_ms": payload.get("sent_at_ms", 0)})
+        elif opcode == MSG_PONG:
+            self.last_pong[sender_pid] = time.time()
+            rtt = max(0.0, (time.time() * 1000) - payload.get("echo_sent_at_ms", time.time() * 1000))
+            self.channel_rtt[sender_pid] = rtt / 1000.0
+            self.channel_rto_base[sender_pid] = max(RTO_INIT, min(RTO_MAX, (rtt / 1000.0) * 2.5))
+            self.channel_rto[sender_pid] = self.channel_rto_base[sender_pid]
+        elif opcode == MSG_SEED_COMMIT:
+            self._handle_seed_commit(sender_pid, payload)
+        elif opcode == MSG_SEED_REVEAL:
+            self._handle_seed_reveal(sender_pid, payload)
+        elif opcode == MSG_RING_CONFIRM:
+            self._handle_ring_confirm(sender_pid, payload)
+        elif opcode == MSG_CARD_COMMIT:
+            self._handle_card_commit(sender_pid, payload)
+        elif opcode == MSG_CARD_REVEAL:
+            self._handle_card_reveal(sender_pid, payload)
+        elif opcode == MSG_ACTION_ANNOUNCE:
+            self._handle_action_announce(sender_pid, payload)
+        elif opcode == MSG_HAND_PASS:
+            self._handle_hand_pass(sender_pid, payload)
+        elif opcode == MSG_RESOURCE_QUERY and not self.spectator:
+            self._handle_resource_query(sender_pid, payload)
+        elif opcode == MSG_RESOURCE_OFFER and not self.spectator:
+            self._handle_resource_offer(sender_pid, payload)
+        elif opcode == MSG_RESOURCE_BUY and not self.spectator:
+            self._handle_resource_buy(sender_pid, payload)
+        elif opcode == MSG_AGE_END:
+            self._handle_age_end(sender_pid, payload)
+        elif opcode == MSG_SCORE_REPORT:
+            self._handle_score_report(sender_pid, payload)
+        elif opcode == MSG_GAME_END:
+            print("\n[+] Consensus reached: GAME_END broadcast confirmed.")
+        elif opcode == MSG_DIRECT_MESSAGE and not self.spectator:
+            text = payload.get("text")
+            if not isinstance(text, str) or len(text.encode("utf-8")) > 1000:
+                self.broadcast_error("MALFORMED_MESSAGE", f"Invalid DIRECT_MESSAGE from peer {sender_pid}", sender_pid)
+                return
+            print(f"\n[DM from {self._pname(sender_pid)} (Peer {sender_pid})]: {text}")
+        elif opcode == MSG_GROUP_MESSAGE and not self.spectator:
+            text = payload.get("text")
+            if not isinstance(text, str) or len(text.encode("utf-8")) > 1000:
+                self.broadcast_error("MALFORMED_MESSAGE", f"Invalid GROUP_MESSAGE from peer {sender_pid}", sender_pid)
+                return
+            print(f"\n[GROUP CHAT from {self._pname(sender_pid)} (Peer {sender_pid})]: {text}")
+        elif opcode == MSG_DISCONNECT:
+            self._handle_disconnect(sender_pid, payload)
+        elif opcode == MSG_ERROR:
+            print(f"\n[!] ERROR BROADCAST: {payload.get('code')} -> {payload.get('detail')}")
+            self._handle_error(sender_pid, payload)
+
     def _game_listener(self):
         while self.running:
             try:
                 data, addr = self.game_sock.recvfrom(65535)
-                opcode, flags, sender_pid, sess_id, plen, seq, ack, payload = self.unpack_packet(data)
+                try:
+                    opcode, flags, sender_pid, sess_id, plen, seq, ack, payload = self.unpack_packet(data)
+                except Exception as e:
+                    offender = next((pid for pid, maddr in self.manifest.items() if maddr == addr), None)
+                    if offender is not None and self.lobby_closed and not self.spectator:
+                        self.broadcast_error("MALFORMED_MESSAGE", f"Malformed datagram from peer {offender}: {e}", offender)
+                    continue
+                if sess_id != self.session_id:
+                    continue
                 self.log("RECV", addr, opcode, seq, ack, flags, payload)
                 if sender_pid in self.manifest:
                     self.last_heard[sender_pid] = time.time()
 
-                if flags & FLAG_ACK and ack > 0:
+                # RFC 5 & 6.2: Cumulative ACK handling + sliding window flush
+                if (flags & FLAG_ACK) and ack > 0 and sender_pid in self.manifest:
+                    to_emit = []
                     with self.state_lock:
-                        if (sender_pid, ack) in self.unacked_packets:
-                            del self.unacked_packets[(sender_pid, ack)]
+                        acked = [k for k in self.unacked_packets if k[0] == sender_pid and k[1] <= ack]
+                        for k in acked:
+                            del self.unacked_packets[k]
+                        if acked:
                             self.channel_rto[sender_pid] = self.channel_rto_base.get(sender_pid, RTO_INIT)
+                            to_emit = self._flush_channel_queue_locked(sender_pid)
+                    for raw, t_addr, op, cseq, cack, cflags, cpl in to_emit:
+                        self._raw_send(raw, t_addr)
+                        self.log("SENT", t_addr, op, cseq, cack, cflags, cpl)
 
+                if opcode == MSG_ACK:
+                    continue
+
+                # RFC 6.1 & 6.4: In-order buffering, deduplication, and T_ACK_DELAY delayed bare ACK
                 if opcode not in UNRELIABLE_MESSAGES and seq > 0 and not self.spectator:
+                    if sender_pid not in self.manifest:
+                        continue
+                    to_deliver, re_ack = [], None
                     with self.state_lock:
-                        self.channel_highest_ack[sender_pid] = max(
-                            self.channel_highest_ack.get(sender_pid, 0), seq
-                        )
-                        if seq in self.delivered_seqs.setdefault(sender_pid, set()):
-                            self.send_bare_ack(sender_pid, seq)
-                            continue
-                        self.delivered_seqs[sender_pid].add(seq)
-                    self.send_bare_ack(sender_pid, seq)
+                        next_exp = self.channel_next_expected_seq.get(sender_pid, 1)
+                        rx_buf = self.channel_rx_buffer.setdefault(sender_pid, {})
+                        if seq < next_exp or seq in rx_buf:
+                            re_ack = self.channel_highest_ack.get(sender_pid, 0)
+                        else:
+                            rx_buf[seq] = (opcode, sender_pid, addr, payload)
+                            while next_exp in rx_buf:
+                                to_deliver.append(rx_buf.pop(next_exp))
+                                next_exp += 1
+                            self.channel_next_expected_seq[sender_pid] = next_exp
+                            self.channel_highest_ack[sender_pid] = next_exp - 1
+                            if next_exp - 1 > 0:
+                                self.pending_ack_deadline.setdefault(sender_pid, time.time() + T_ACK_DELAY)
+                    if re_ack is not None and re_ack > 0:
+                        self.send_bare_ack(sender_pid, re_ack)
+                        continue
+                    for d_op, d_pid, d_addr, d_pl in to_deliver:
+                        self._dispatch_message(d_op, d_pid, d_addr, d_pl)
+                    continue
 
-                if sender_pid in self.disconnected_peers and opcode != MSG_DISCONNECT:
-                    continue   # RFC 11.3: a peer marked DISCONNECTED is excluded from the session
-                if opcode in (MSG_LOBBY_PRESENCE, MSG_LOBBY_LEAVE, MSG_LOBBY_START_VOTE, MSG_LOBBY_START_ACK):
-                    self._handle_lobby_packet(opcode, payload, addr)
-                elif opcode == MSG_SPECTATOR_SYNC and self.spectator:
-                    self.seating_order = payload.get("seating_order", [])
-                    self.manifest_names = {int(k): v for k, v in payload.get("manifest_names", {}).items()}
-                    self.all_wonders = {int(k): v for k, v in payload.get("all_wonders", {}).items()}
-                    self.public_tableaus = {int(k): v for k, v in payload.get("public_tableaus", {}).items()}
-                    self.current_age = payload.get("age", 1)
-                    self.current_turn = payload.get("turn", 1)
-                    self.lobby_closed = True
-                    print(f"\n[SPECTATOR] Synchronized with live game! (Age {self.current_age}, Turn {self.current_turn})")
-                    self.print_spectator_dashboard()
-                elif opcode == MSG_HELLO and not self.spectator:
-                    self.send_reliable(sender_pid, MSG_HELLO_ACK, {})
-                elif opcode == MSG_HELLO_ACK and not self.spectator:
-                    self.hello_acks_received.add(sender_pid)
-                    if sender_pid in self.manifest:
-                        self.send_unreliable(self.manifest[sender_pid], MSG_PING, {"sent_at_ms": int(time.time() * 1000)})
-                elif opcode == MSG_PING and not self.spectator:
-                    self.send_unreliable(addr, MSG_PONG, {"echo_sent_at_ms": payload.get("sent_at_ms", 0)})
-                elif opcode == MSG_PONG:
-                    self.last_pong[sender_pid] = time.time()
-                    rtt = (time.time() * 1000) - payload.get("echo_sent_at_ms", time.time() * 1000)
-                    self.channel_rtt[sender_pid] = rtt / 1000.0
-                    self.channel_rto_base[sender_pid] = max(0.200, min(RTO_MAX, (rtt / 1000.0) * 2.5))
-                    self.channel_rto[sender_pid] = self.channel_rto_base[sender_pid]
-                elif opcode == MSG_SEED_COMMIT:
-                    self._handle_seed_commit(sender_pid, payload)
-                elif opcode == MSG_SEED_REVEAL:
-                    self._handle_seed_reveal(sender_pid, payload)
-                elif opcode == MSG_RING_CONFIRM:
-                    self._handle_ring_confirm(sender_pid, payload)
-                elif opcode == MSG_CARD_COMMIT:
-                    self._handle_card_commit(sender_pid, payload)
-                elif opcode == MSG_CARD_REVEAL:
-                    self._handle_card_reveal(sender_pid, payload)
-                elif opcode == MSG_ACTION_ANNOUNCE:
-                    self._handle_action_announce(sender_pid, payload)
-                elif opcode == MSG_HAND_PASS:
-                    self._handle_hand_pass(sender_pid, payload)
-                elif opcode == MSG_RESOURCE_QUERY and not self.spectator:
-                    self._handle_resource_query(sender_pid, payload)
-                elif opcode == MSG_RESOURCE_OFFER and not self.spectator:
-                    self._handle_resource_offer(sender_pid, payload)
-                elif opcode == MSG_RESOURCE_BUY and not self.spectator:
-                    self._handle_resource_buy(sender_pid, payload)
-                elif opcode == MSG_AGE_END:
-                    self._handle_age_end(sender_pid, payload)
-                elif opcode == MSG_SCORE_REPORT:
-                    self._handle_score_report(sender_pid, payload)
-                elif opcode == MSG_GAME_END:
-                    print("\n[+] Consensus reached: GAME_END broadcast confirmed.")
-                elif opcode == MSG_DIRECT_MESSAGE and not self.spectator:
-                    print(f"\n[DM from Peer {sender_pid}]: {payload.get('text')}")
-                elif opcode == MSG_GROUP_MESSAGE and not self.spectator:
-                    print(f"\n[GROUP CHAT]: {payload.get('text')}")
-                elif opcode == MSG_DISCONNECT:
-                    self._handle_disconnect(sender_pid, payload)
-                elif opcode == MSG_ERROR:
-                    print(f"\n[!] ERROR BROADCAST: {payload.get('code')} -> {payload.get('detail')}")
-                    self._handle_error(sender_pid, payload)
-
+                self._dispatch_message(opcode, sender_pid, addr, payload)
             except ConnectionResetError:
                 continue
+            except OSError:
+                break
             except Exception as e:
                 print(f"[!] _game_listener error: {type(e).__name__}: {e}")
 
