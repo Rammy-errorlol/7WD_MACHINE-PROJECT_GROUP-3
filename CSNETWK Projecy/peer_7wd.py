@@ -15,6 +15,7 @@ from card_engine import (
     card_science_symbol,
     compute_all_scores,
     compute_cheapest_trade_plan,
+    compute_tableau_shields,
     extract_production,
     immediate_card_coins,
     immediate_wonder_stage_coins,
@@ -197,6 +198,7 @@ class Peer7WDNode:
         self.future_card_reveals: Dict[Tuple[int, int, int], dict] = {}
         self.future_action_announces: Dict[Tuple[int, int, int], dict] = {}
         self.age_end_shields: Dict[int, int] = {}
+        self.pending_age_ends: Dict[Tuple[int, int], dict] = {}
         self.collected_score_reports: Dict[int, dict] = {}
         self.game_end_broadcasted = False
 
@@ -206,8 +208,8 @@ class Peer7WDNode:
         self.offer_event = threading.Event()
         self.resolving_turn = False
         self.pending_seed_reveals: Dict[int, bytes] = {}
-        self.my_pass_sent = False                      # my outbound HAND_PASS for this turn has been sent
-        self.inbound_hands: List[dict] = []            # neighbour HAND_PASSes, held until my own turn is finished
+        self.my_pass_sent = False                    
+        self.inbound_hands: List[dict] = []          
         self.pending_card_reveals: Dict[int, dict] = {}
 
         self.chosen_card: Optional[Dict[str, Any]] = None
@@ -221,19 +223,19 @@ class Peer7WDNode:
         self.disconnected_peers: Set[int] = set()
         # --- DISCONNECT / liveness state (RFC 6.3, 7.9, 11.3) ---
         self.aborted = False
-        self.failed_channels: Set[int] = set()      # 6.3: our sending direction to these peers is permanently failed
-        self.incidents: Dict[str, dict] = {}        # 7.9: incident_id -> {offender, reporters, echoed, ...}
+        self.failed_channels: Set[int] = set()     
+        self.incidents: Dict[str, dict] = {}      
         self.last_pong: Dict[int, float] = {}
-        self.turn_misses: Dict[int, int] = {}       # consecutive missed CARD_COMMIT barriers per peer
-        self.turn_absent: Set[int] = set()          # peers excluded from THIS turn's barriers only
+        self.turn_misses: Dict[int, int] = {}     
+        self.turn_absent: Set[int] = set()        
         self.turn_phase_start: Optional[float] = None
         self.seed_phase_start: Optional[float] = None
         self.score_phase_start: Optional[float] = None
-        self.drop_to_pids: Set[int] = set(drop_to or [])   # TEST ONLY: swallow outgoing packets to these peers
-        self.last_heard: Dict[int, float] = {}               # 7.5: last datagram of any kind from each manifest peer
+        self.drop_to_pids: Set[int] = set(drop_to or [])  
+        self.last_heard: Dict[int, float] = {}              
         self.join_deadline: Optional[float] = None
-        self.lost_passes: Dict[int, List[dict]] = {}          # HAND_PASSes that never got through to a failed channel
-        self.last_pass: Optional[Tuple[int, dict]] = None    # (target_pid, payload) of my latest HAND_PASS
+        self.lost_passes: Dict[int, List[dict]] = {}       
+        self.last_pass: Optional[Tuple[int, dict]] = None    
         self.state_lock = threading.Lock()
         self._turn_lock = threading.RLock()
 
@@ -417,6 +419,7 @@ class Peer7WDNode:
     #  * "Marked DISCONNECTED" is a local state on each peer; the DISCONNECT message itself
     #    ({reason}) is a peer announcing ITS OWN exit (USER_QUIT / QUORUM_LOST).
     # ==================================================================
+        
     def _raw_send(self, raw: bytes, addr: Tuple[str, int]):
         """Single choke point for game-channel datagrams (lets --drop-to / 'drop' simulate a dead link)."""
         if self.drop_to_pids:
@@ -480,7 +483,7 @@ class Peer7WDNode:
                 for key in sorted(k for k in self.unacked_packets if k[0] == pid):
                     item = self.unacked_packets[key]
                     if item["opcode"] == MSG_HAND_PASS:
-                        lost_passes.append(item["payload"])      # never ACKed -> the dead seat never got it
+                        lost_passes.append(item["payload"])   
                     del self.unacked_packets[key]
             self.pending_offers.pop(pid, None)
             self.pending_seed_reveals.pop(pid, None)
@@ -491,7 +494,6 @@ class Peer7WDNode:
                 self._abort_quorum_lost()
                 return
             # 11.3: the Ring is not recomputed. Every HAND_PASS that was still un-ACKed when the seat died is lost,
-            # even if I have already advanced to my next turn, so re-send each one to the next live seat.
             for pl in lost_passes:
                 if pl.get("turn") == 6:
                     continue
@@ -609,7 +611,7 @@ class Peer7WDNode:
             open_ids = [i for i, inc in self.incidents.items() if inc["offender"] == pid and not inc["resolved"]]
             if open_ids:
                 for iid in open_ids:
-                    self._echo(iid)            # our own channel has exceeded RETRY_MAX: that is our corroboration
+                    self._echo(iid)         
             else:
                 self._open_incident(pid, f"channel to peer {pid} exceeded RETRY_MAX")
 
@@ -649,7 +651,7 @@ class Peer7WDNode:
         iid = payload["incident_id"]
         seat = payload.get("offending_peer")
         if isinstance(seat, int) and self.seating_order and 0 <= seat < len(self.seating_order):
-            offender = self.seating_order[seat]            # offending_peer is a SEAT (RFC 8.3)
+            offender = self.seating_order[seat]         
         else:
             offender = seat
         if offender not in self.manifest or offender == self.manifest_peer_id or offender in self.disconnected_peers:
@@ -658,7 +660,7 @@ class Peer7WDNode:
         inc["reporters"].add(sender_pid)
         if not inc["echoed"] and not inc["testing"]:
             if offender in self.failed_channels:
-                self._echo(iid)                            # our channel already exceeded RETRY_MAX
+                self._echo(iid)                      
             else:
                 inc["testing"] = True
                 threading.Thread(target=self._corroborate_by_ping, args=(iid,), daemon=True).start()
@@ -697,12 +699,10 @@ class Peer7WDNode:
         if off == self.manifest_peer_id or off in self.disconnected_peers:
             inc["resolved"] = True
             return
-        needed = set(self._live_pids()) - {off}            # every OTHER live peer must have echoed this incident_id
+        needed = set(self._live_pids()) - {off}      
         if needed and needed <= inc["reporters"]:
             inc["resolved"] = True
             print(f"[*] Incident {iid[:8]}: all {len(needed)} other live peers corroborated -> consensus on peer {off}.")
-            # Consensus reached: broadcast DISCONNECT (best-effort, 8.1). {reason} is the RFC payload; offending_peer /
-            # peer_id / incident_id are extensions (receivers ignore unknown fields) naming who the consensus is about.
             seat = self.seating_order.index(off) if off in self.seating_order else off
             self.broadcast_mesh(MSG_DISCONNECT, {"reason": "TIMEOUT", "offending_peer": seat,
                                                  "peer_id": off, "incident_id": iid}, reliable=False)
@@ -1278,6 +1278,7 @@ class Peer7WDNode:
         self.coins = int(tab["coins"])
         self.built_cards = list(tab["built_cards"])
         self.wonder_stages_built = int(tab["wonder_stages_built"])
+        self.military_shields = compute_tableau_shields(tab)
         self.military_tokens = list(tab["military_tokens"])
         self.science_symbols = list(tab["science_symbols"])
         fixed, _, _ = extract_production(tab)
@@ -1808,10 +1809,9 @@ class Peer7WDNode:
                 self.broadcast_error("MALFORMED_MESSAGE", f"Turn 6 HAND_PASS must be empty from peer {sender_pid}", sender_pid)
             return
         # RFC 7.8 step 6: do NOT start the next turn until my own turn is finished and my own pass is sent.
-        # A fast neighbour's hand can arrive while I am still resolving (e.g. waiting on a trade), so hold it.
         key = (payload.get("age"), payload.get("turn"))
         if any((h.get("age"), h.get("turn")) == key for h in self.inbound_hands):
-            return                                   # duplicate (e.g. original + re-routed copy)
+            return  
         self.inbound_hands.append(payload)
         self._try_advance_turn()
 
@@ -1842,50 +1842,76 @@ class Peer7WDNode:
         self._drain_future_turn_messages()
 
     def _resolve_military_age_end(self):
-        print(f"\n[*] Broadcasting military shields for Age {self.current_age} resolution...")
+        self.state = "AGE_END"
+        self._sync_own_from_public()
+        self.military_shields = compute_tableau_shields(self.public_tableaus[self.manifest_peer_id])
+        print(f"\n[*] Broadcasting military shields ({self.military_shields}) for Age {self.current_age} resolution...")
         self.age_end_shields[self.manifest_peer_id] = self.military_shields
         self.broadcast_mesh(MSG_AGE_END, {
             "age": self.current_age,
             "shields": self.military_shields,
             "peer_name": self.display_name
         })
+        for (spid, age_k), pl in list(self.pending_age_ends.items()):
+            if age_k == self.current_age:
+                self.pending_age_ends.pop((spid, age_k), None)
+                self._handle_age_end(spid, pl)
         self._check_age_end_barrier()
 
     @_turn_locked
     def _handle_age_end(self, sender_pid: int, payload: dict):
-        self.age_end_shields[sender_pid] = payload["shields"]
+        age, shields = payload.get("age"), payload.get("shields")
+        if age not in (1, 2, 3) or not isinstance(shields, int) or shields < 0:
+            self.broadcast_error("MALFORMED_MESSAGE", f"Malformed AGE_END from peer {sender_pid}", sender_pid)
+            return
+        if not self.spectator:
+            if self.state == "DEALT" and age == self.current_age and self.current_turn == 6:
+                self.pending_age_ends[(sender_pid, age)] = payload
+                return
+            if self.state != "AGE_END" or age != self.current_age:
+                self.broadcast_error("AGE_MISMATCH", f"AGE_END for Age {age} in state {self.state} (Age {self.current_age})", sender_pid)
+                return
+            expected = compute_tableau_shields(self.public_tableaus.get(sender_pid, {}))
+            if shields != expected:
+                self.broadcast_error("AGE_MISMATCH", f"Shield mismatch from peer {sender_pid}: reported {shields}, expected {expected}", sender_pid)
+                return
+        self.age_end_shields[sender_pid] = shields
 
-        if self.spectator and len(self.age_end_shields) == len(self.seating_order):
-            print(f"\n[SPECTATOR] Age {payload.get('age')} Ended! Military Results:")
+        if self.spectator and len(self.age_end_shields) >= len(self._live_ring()):
+            print(f"\n[SPECTATOR] Age {age} Ended! Military Results:")
             for pid, sh in self.age_end_shields.items():
                 pname = self.manifest_names.get(pid, f"Player {pid}")
                 print(f"  {pname}: {sh} shields")
+            self._apply_military_tokens(age)
             self.age_end_shields.clear()
+            return
 
         self._check_age_end_barrier()
+
+    def _apply_military_tokens(self, age: int):
+        live = self._live_ring()
+        k = len(live)
+        win_vp = 1 if age == 1 else 3 if age == 2 else 5
+        for seat_idx, pid in enumerate(live):
+            l_pid = live[(seat_idx - 1) % k]
+            r_pid = live[(seat_idx + 1) % k]
+            toks = self.public_tableaus[pid].setdefault("military_tokens", [])
+            if self.age_end_shields[pid] > self.age_end_shields[l_pid]:
+                toks.append(win_vp)
+            elif self.age_end_shields[pid] < self.age_end_shields[l_pid]:
+                toks.append(-1)
+            if self.age_end_shields[pid] > self.age_end_shields[r_pid]:
+                toks.append(win_vp)
+            elif self.age_end_shields[pid] < self.age_end_shields[r_pid]:
+                toks.append(-1)
 
     @_turn_locked
     def _check_age_end_barrier(self):
         live = self._live_ring()
-        if (not self.spectator and live and set(live) <= set(self.age_end_shields)
+        if (not self.spectator and self.state == "AGE_END" and live and set(live) <= set(self.age_end_shields)
                 and self.manifest_peer_id in self.age_end_shields):
-            k = len(live)          # disconnected peers are excluded from military comparisons (11.3)
-            win_vp = 1 if self.current_age == 1 else 3 if self.current_age == 2 else 5
-
-            for seat_idx, pid in enumerate(live):
-                l_pid = live[(seat_idx - 1) % k]
-                r_pid = live[(seat_idx + 1) % k]
-                toks = self.public_tableaus[pid].setdefault("military_tokens", [])
-                if self.age_end_shields[pid] > self.age_end_shields[l_pid]:
-                    toks.append(win_vp)
-                elif self.age_end_shields[pid] < self.age_end_shields[l_pid]:
-                    toks.append(-1)
-                if self.age_end_shields[pid] > self.age_end_shields[r_pid]:
-                    toks.append(win_vp)
-                elif self.age_end_shields[pid] < self.age_end_shields[r_pid]:
-                    toks.append(-1)
-
-            self.military_tokens = list(self.public_tableaus[self.manifest_peer_id]["military_tokens"])
+            self._apply_military_tokens(self.current_age)
+            self._sync_own_from_public()
             self.age_end_shields.clear()
             if self.current_age < 3:
                 self._deal_age(self.current_age + 1)
@@ -1893,25 +1919,26 @@ class Peer7WDNode:
                 self._compute_and_broadcast_scores()
 
     def _compute_and_broadcast_scores(self):
+        self.state = "SCORING"
+        self._sync_own_from_public()
         print("\n[*] Game End: Computing 7-category independent final scores (RFC 7.11)...")
-        self.public_tableaus[self.manifest_peer_id] = {
-            "coins": self.coins,
-            "military_tokens": self.military_tokens,
-            "wonder_stages_built": self.wonder_stages_built,
-            "built_cards": self.built_cards,
-            "science_symbols": self.science_symbols,
-            "wonder_board": self.my_wonder_board
-        }
-
         all_computed = compute_all_scores(self._live_ring(), self.public_tableaus)
         my_report = all_computed[self.manifest_peer_id]
         self.collected_score_reports[self.manifest_peer_id] = my_report
         self.broadcast_mesh(MSG_SCORE_REPORT, my_report)
-        self.score_phase_start = time.time()     # start the T_SCORE_TIMEOUT window
+        self.score_phase_start = time.time()  
         self._check_score_barrier()
 
     @_turn_locked
     def _handle_score_report(self, sender_pid: int, payload: dict):
+        required = ("military", "treasury", "wonder", "civilian", "scientific", "commercial", "guilds", "total")
+        if any(not isinstance(payload.get(k), int) for k in required):
+            self.broadcast_error("MALFORMED_MESSAGE", f"Malformed SCORE_REPORT from peer {sender_pid}", sender_pid)
+            return
+        if not self.spectator and self.state not in ("AGE_END", "SCORING", "DONE"):
+            if not (self.state == "DEALT" and self.current_age == 3 and self.current_turn == 6):
+                self.broadcast_error("OUT_OF_PHASE", f"SCORE_REPORT from peer {sender_pid} in state {self.state}", sender_pid)
+                return
         self.collected_score_reports[sender_pid] = payload
         self._check_score_barrier()
 
@@ -1919,22 +1946,24 @@ class Peer7WDNode:
     def _check_score_barrier(self):
         live = self._live_ring()
         if (live and set(live) <= set(self.collected_score_reports) and not self.game_end_broadcasted
-                and (self.spectator or self.manifest_peer_id in self.collected_score_reports)):
+                and (self.spectator or (self.state == "SCORING" and self.manifest_peer_id in self.collected_score_reports))):
             # disconnected peers are excluded from the cross-check and from GAME_END's final_scores (7.11)
             reports = {p: r for p, r in self.collected_score_reports.items() if p in live}
             if not self.spectator:
                 expected_all = compute_all_scores(live, self.public_tableaus)
-                cats = ("military", "wonder", "civilian", "scientific", "commercial", "guilds")
+                cats = ("military", "treasury", "wonder", "civilian", "scientific", "commercial", "guilds")
                 for pid, reported in reports.items():
                     exp = expected_all.get(pid, {})
                     bad = [c for c in cats if reported.get(c) != exp.get(c)]
-                    if sum(reported.get(c, 0) for c in cats + ("treasury",)) != reported.get("total"):
+                    if sum(reported.get(c, 0) for c in cats) != reported.get("total"):
                         bad.append("total != sum of categories")
                     if bad:
                         self.broadcast_error("SCORE_MISMATCH", f"SCORE_REPORT mismatch from peer {pid}: {bad}", pid)
                         return
 
             self.game_end_broadcasted = True
+            self.score_phase_start = None
+            self.state = "DONE"
             print("\n======================= FINAL SCOREBOARD =======================")
             ranked = []
             for pid, sc in reports.items():
