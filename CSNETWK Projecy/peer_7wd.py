@@ -12,9 +12,12 @@ from card_engine import (
     CardDatabaseEngine,
     buyer_trade_price,
     can_satisfy_own_resources,
+    card_science_symbol,
     compute_all_scores,
     compute_cheapest_trade_plan,
     extract_production,
+    immediate_card_coins,
+    immediate_wonder_stage_coins,
     parse_card_cost,
     sellable_quantity,
     verify_chaining,
@@ -190,6 +193,9 @@ class Peer7WDNode:
         self.card_commits: Dict[int, str] = {}
         self.card_reveals: Dict[int, dict] = {}
         self.action_announcements: Dict[int, dict] = {}
+        self.future_card_commits: Dict[Tuple[int, int, int], dict] = {}
+        self.future_card_reveals: Dict[Tuple[int, int, int], dict] = {}
+        self.future_action_announces: Dict[Tuple[int, int, int], dict] = {}
         self.age_end_shields: Dict[int, int] = {}
         self.collected_score_reports: Dict[int, dict] = {}
         self.game_end_broadcasted = False
@@ -1245,6 +1251,25 @@ class Peer7WDNode:
         print(f"                AGE {age} HAS COMMENCED")
         print(f"=======================================================")
         self._display_hand()
+        self._drain_future_turn_messages()
+
+    def _is_upcoming_turn(self, age: int, turn: int) -> bool:
+        if self.state == "SEEDING" and self.shared_seed is not None and age == 1 and turn == 1:
+            return True
+        if self.state == "DEALT" and age == self.current_age and turn == self.current_turn + 1 and self.current_turn < 6:
+            return True
+        if self.state in ("DEALT", "AGE_END") and age == self.current_age + 1 and turn == 1 and self.current_age < 3:
+            return True
+        return False
+
+    def _drain_future_turn_messages(self):
+        a, t = self.current_age, self.current_turn
+        for k in [k for k in list(self.future_card_commits) if k[0] == a and k[1] == t]:
+            self._handle_card_commit(k[2], self.future_card_commits.pop(k))
+        for k in [k for k in list(self.future_card_reveals) if k[0] == a and k[1] == t]:
+            self._handle_card_reveal(k[2], self.future_card_reveals.pop(k))
+        for k in [k for k in list(self.future_action_announces) if k[0] == a and k[1] == t]:
+            self._handle_action_announce(k[2], self.future_action_announces.pop(k))
 
     def _sync_own_from_public(self):
         tab = self.public_tableaus.get(self.manifest_peer_id)
@@ -1410,7 +1435,21 @@ class Peer7WDNode:
 
     @_turn_locked
     def _handle_card_commit(self, sender_pid: int, payload: dict):
-        self.card_commits[sender_pid] = payload["commitment"]
+        age, turn, commit = payload.get("age"), payload.get("turn"), payload.get("commitment")
+        if not isinstance(age, int) or not isinstance(turn, int) or not isinstance(commit, str) or len(commit) != 64:
+            self.broadcast_error("MALFORMED_MESSAGE", f"Malformed CARD_COMMIT from peer {sender_pid}", sender_pid)
+            return
+        if self.spectator:
+            self.current_age, self.current_turn = age, turn
+            self.card_commits[sender_pid] = commit
+            return
+        if self.state != "DEALT" or age != self.current_age or turn != self.current_turn:
+            if self._is_upcoming_turn(age, turn):
+                self.future_card_commits[(age, turn, sender_pid)] = payload
+                return
+            self.broadcast_error("OUT_OF_PHASE", f"CARD_COMMIT for Age {age} Turn {turn} in state {self.state}", sender_pid)
+            return
+        self.card_commits[sender_pid] = commit
         if sender_pid not in self.turn_absent:
             self.turn_misses[sender_pid] = 0     # 11.3: only CONSECUTIVE misses count
         early = self.pending_card_reveals.pop(sender_pid, None)
@@ -1420,7 +1459,7 @@ class Peer7WDNode:
 
     @_turn_locked
     def _check_card_commit_barrier(self):
-        if not self.spectator and self.chosen_card is not None and not self.revealed_this_turn:
+        if not self.spectator and self.state == "DEALT" and self.chosen_card is not None and not self.revealed_this_turn:
             if self._expected_peers() <= set(self.card_commits):
                 self.revealed_this_turn = True
                 self.turn_phase_start = None
@@ -1439,18 +1478,49 @@ class Peer7WDNode:
 
     @_turn_locked
     def _handle_card_reveal(self, sender_pid: int, payload: dict):
-        expected_commit = self.card_commits.get(sender_pid)
+        age, turn = payload.get("age"), payload.get("turn")
         cid = payload.get("card_id", "")
         act = payload.get("action", "")
-        nonce_bytes = bytes.fromhex(payload.get("nonce", ""))
-        if not expected_commit and not self.spectator:
+        nonce_hex = payload.get("nonce", "")
+        if not isinstance(age, int) or not isinstance(turn, int) or act not in ("BUILD", "WONDER_STAGE", "DISCARD") or not isinstance(nonce_hex, str) or len(nonce_hex) != 64:
+            self.broadcast_error("MALFORMED_MESSAGE", f"Malformed CARD_REVEAL from peer {sender_pid}", sender_pid)
+            return
+        if self.spectator:
+            self.current_age, self.current_turn = age, turn
+            self.card_reveals[sender_pid] = payload
+            return
+        if self.state != "DEALT" or age != self.current_age or turn != self.current_turn:
+            if self._is_upcoming_turn(age, turn):
+                self.future_card_reveals[(age, turn, sender_pid)] = payload
+                return
+            self.broadcast_error("OUT_OF_PHASE", f"CARD_REVEAL for Age {age} Turn {turn} in state {self.state}", sender_pid)
+            return
+        expected_commit = self.card_commits.get(sender_pid)
+        nonce_bytes = bytes.fromhex(nonce_hex)
+        if not expected_commit:
             self.pending_card_reveals[sender_pid] = payload   # commit not here yet: verify once it arrives
             return
-        if expected_commit and cid:
+        if act == "BUILD":
+            if not isinstance(cid, str) or not cid:
+                self.broadcast_error("MALFORMED_MESSAGE", f"BUILD CARD_REVEAL missing card_id from peer {sender_pid}", sender_pid)
+                return
             token = cid.encode("utf-8") + act.encode("utf-8") + nonce_bytes
             if sha256_hex(token) != expected_commit:
                 self.broadcast_error("COMMITMENT_MISMATCH", f"CARD_REVEAL mismatch from peer {sender_pid}", sender_pid)
                 return
+            # RFC 7.9: verify revealed BUILD is affordable from Public Log
+            card_def = self.card_engine.lookup_card(cid)
+            if card_def is None:
+                self.broadcast_error("MALFORMED_MESSAGE", f"Unknown card_id '{cid}' from peer {sender_pid}", sender_pid)
+                return
+            stab = self.public_tableaus.get(sender_pid)
+            if stab is not None and not verify_chaining(card_def, stab["built_cards"]) and not self._can_use_olympia_a2_free(stab, age):
+                _, _, l_tab, r_tab = self._neighbor_tabs(sender_pid)
+                cr, rr = parse_card_cost(card_def["cost"])
+                ok, _, _ = compute_cheapest_trade_plan(stab, l_tab, r_tab, cr, rr, stab["coins"])
+                if not ok:
+                    self.broadcast_error("MALFORMED_MESSAGE", f"Unaffordable BUILD '{cid}' revealed by peer {sender_pid}", sender_pid)
+                    return
         self.card_reveals[sender_pid] = payload
         self._check_card_reveal_barrier()
 
@@ -1519,115 +1589,180 @@ class Peer7WDNode:
         return True, bool(silent_peers), bought_rfc
 
     def _execute_resolve_and_announce(self):
-        card = self.chosen_card
-        action = self.chosen_action
-        self.current_hand = [c for c in self.current_hand if c["instance_id"] != card["instance_id"]]
+        with self._turn_lock:
+            card, action, use_oly = self.chosen_card, self.chosen_action, self.chosen_uses_olympia_free
+            if card is None:
+                return
+            self.current_hand = [c for c in self.current_hand if c["instance_id"] != card["instance_id"]]
+            self.resolving_turn = True
+
+        own_tab = self.public_tableaus[self.manifest_peer_id]
+        bought_rfc, coins_paid = [], 0
 
         if action == "BUILD":
-            coins_req, res_req = parse_card_cost(card["cost"])
-            is_chained = verify_chaining(card, self.built_cards)
-            if not (is_chained or self.chosen_uses_olympia_free):
-                ok, _timed_out, _bought = self._acquire_missing_resources(res_req, coins_req)
+            if not (verify_chaining(card, own_tab["built_cards"]) or use_oly):
+                coins_req, res_req = parse_card_cost(card["cost"])
+                ok, timed_out, bought_rfc = self._acquire_missing_resources(res_req, coins_req)
                 if not ok:
-                    action = "DISCARD"
-
-        announce_payload = {
-            "action": action,
-            "age": self.current_age,
-            "turn": self.current_turn,
-            "peer_name": self.display_name
-        }
-
-        if action == "BUILD":
-            coins_req, _ = parse_card_cost(card["cost"])
-            is_chained = verify_chaining(card, self.built_cards)
-            cost_paid = {
-                "coins": 0 if is_chained else coins_req,
-                "resources_bought": list(self.resources_bought_this_turn)
-            }
-
-            self.coins -= cost_paid["coins"]
-            self.built_cards.append(card)
-            self._apply_card_effects(card)
-
-            announce_payload["card_id"] = card["card_id"]
-            announce_payload["cost_paid"] = cost_paid
-
+                    if timed_out:
+                        print("[*] Neighbor timed out on RESOURCE_QUERY -> falling back to DISCARD for +3 coins (RFC 7.9).")
+                    action, coins_paid, bought_rfc = "DISCARD", 0, []
+                else:
+                    coins_paid = coins_req
         elif action == "WONDER_STAGE":
-            self.wonder_stages_built += 1
-            announce_payload["stage_index"] = self.wonder_stages_built
+            st = self.my_wonder_board["stages"][own_tab["wonder_stages_built"]]
+            coins_req, res_req = parse_card_cost(st["cost"])
+            ok, timed_out, bought_rfc = self._acquire_missing_resources(res_req, coins_req)
+            if not ok:
+                if timed_out:
+                    print("[*] Neighbor timed out on RESOURCE_QUERY for Wonder Stage -> DISCARD for +3 coins (RFC 7.9).")
+                action, coins_paid, bought_rfc = "DISCARD", 0, []
+            else:
+                coins_paid = coins_req
 
-        elif action == "DISCARD":
-            self.coins += 3
+        with self._turn_lock:
+            self.resolving_turn = False
+            announce_payload: Dict[str, Any] = {
+                "action": action, "age": self.current_age, "turn": self.current_turn, "peer_name": self.display_name
+            }
+            if action == "BUILD":
+                announce_payload["card_id"] = card["card_id"]
+                announce_payload["cost_paid"] = {"coins": coins_paid, "resources_bought": bought_rfc}
+            elif action == "WONDER_STAGE":
+                announce_payload["stage_index"] = own_tab["wonder_stages_built"] + 1
+                if bought_rfc or coins_paid > 0:
+                    announce_payload["cost_paid"] = {"coins": coins_paid, "resources_bought": bought_rfc}
 
-        self.resources_bought_this_turn.clear()
-        self.action_announcements[self.manifest_peer_id] = announce_payload
-        self.broadcast_mesh(MSG_ACTION_ANNOUNCE, announce_payload)
-        self._check_action_announce_barrier()
-
-    def _apply_card_effects(self, card: Dict[str, Any]):
-        eff = card.get("effect", "")
-        color = card.get("color", "")
-        if color == "RED":
-            shields = 1 if "1 Shield" in eff else 2 if "2 Shields" in eff else 3
-            self.military_shields += shields
-        elif color in ("BROWN", "GREY"):
-            for r in RESOURCE_KEYS:
-                if f"Produces 1 {r.capitalize()}" in eff or f"Produces 1 {r}" in eff:
-                    self.resources[r] += 1
-        elif color == "YELLOW":
-            if "3 coins" in eff:
-                self.coins += 3
-            elif "West Trading Post" in card["name"]:
-                self.trade_discounts["raw_left"] = 1
-            elif "East Trading Post" in card["name"]:
-                self.trade_discounts["raw_right"] = 1
-            elif "Marketplace" in card["name"]:
-                self.trade_discounts["mfg"] = 1
-        elif color == "GREEN":
-            sym = "TABLET" if "Tablet" in eff else "COMPASS" if "Compass" in eff else "GEAR"
-            self.science_symbols.append(sym)
+            self.action_announcements[self.manifest_peer_id] = announce_payload
+            self.broadcast_mesh(MSG_ACTION_ANNOUNCE, announce_payload)
+            self._check_action_announce_barrier()
 
     @_turn_locked
     def _handle_action_announce(self, sender_pid: int, payload: dict):
-        self.action_announcements[sender_pid] = payload
-        act = payload.get("action")
+        act, age, turn = payload.get("action"), payload.get("age"), payload.get("turn")
+        if act not in ("BUILD", "WONDER_STAGE", "DISCARD") or not isinstance(age, int) or not isinstance(turn, int):
+            self.broadcast_error("MALFORMED_MESSAGE", f"Malformed ACTION_ANNOUNCE from peer {sender_pid}", sender_pid)
+            return
+        if self.spectator:
+            if (age, turn) != (self.current_age, self.current_turn):
+                if self.action_announcements:
+                    self._commit_turn_public_log()
+                    self.action_announcements.clear()
+                self.current_age, self.current_turn = age, turn
+        elif self.state != "DEALT" or age != self.current_age or turn != self.current_turn:
+            if self._is_upcoming_turn(age, turn):
+                self.future_action_announces[(age, turn, sender_pid)] = payload
+                return
+            self.broadcast_error("OUT_OF_PHASE", f"ACTION_ANNOUNCE for Age {age} Turn {turn} in state {self.state}", sender_pid)
+            return
+
         sender_name = payload.get("peer_name", self.manifest_names.get(sender_pid, f"Player {sender_pid}"))
         self.manifest_names[sender_pid] = sender_name
-
         tab = self.public_tableaus.setdefault(sender_pid, {
             "built_cards": [], "coins": 3, "wonder_stages_built": 0,
-            "military_tokens": [], "science_symbols": []
+            "military_tokens": [], "science_symbols": [],
+            "wonder_board": self.all_wonders.get(sender_pid, {}), "olympia_free_age": 0
         })
-        if act == "BUILD":
-            cid = payload.get("card_id")
-            card_obj = self.card_engine.lookup_card(cid) or {"card_id": cid, "color": "UNKNOWN", "effect": ""}
-            cost_paid = payload.get("cost_paid", {})
-            tab["coins"] = tab.get("coins", 3) - int(cost_paid.get("coins", 0))
-            if card_obj.get("color") == "YELLOW" and "3 coins" in card_obj.get("effect", ""):
-                tab["coins"] += 3
-            elif card_obj.get("color") == "GREEN":
-                eff = card_obj.get("effect", "")
-                sym = "TABLET" if "Tablet" in eff else "COMPASS" if "Compass" in eff else "GEAR"
-                tab.setdefault("science_symbols", []).append(sym)
-            tab["built_cards"].append(card_obj)
-            if self.spectator:
-                print(f"[TURN {payload.get('turn')}] {sender_name} BUILT: '{cid}'")
-        elif act == "WONDER_STAGE":
-            tab["wonder_stages_built"] += 1
-            if self.spectator:
-                print(f"[TURN {payload.get('turn')}] {sender_name} BUILT WONDER STAGE {tab['wonder_stages_built']}")
-        elif act == "DISCARD":
-            tab["coins"] += 3
-            if self.spectator:
-                print(f"[TURN {payload.get('turn')}] {sender_name} DISCARDED for 3 coins")
 
+        if act == "BUILD":
+            cid, cp = payload.get("card_id"), payload.get("cost_paid")
+            if not isinstance(cid, str) or not isinstance(cp, dict):
+                self.broadcast_error("MALFORMED_MESSAGE", f"BUILD ACTION_ANNOUNCE missing card_id/cost_paid from peer {sender_pid}", sender_pid)
+                return
+            card_obj = self.card_engine.lookup_card(cid)
+            if card_obj is None:
+                self.broadcast_error("MALFORMED_MESSAGE", f"Unknown card_id '{cid}' from peer {sender_pid}", sender_pid)
+                return
+            # RFC 7.8 step 5: verify chain_from / own production / Olympia A2 when cost_paid is zero
+            if int(cp.get("coins", 0)) == 0 and len(cp.get("resources_bought", [])) == 0:
+                cr, rr = parse_card_cost(card_obj["cost"])
+                if (cr > 0 or any(v > 0 for v in rr.values())) and not (
+                    verify_chaining(card_obj, tab["built_cards"])
+                    or (cr == 0 and can_satisfy_own_resources(tab, rr))
+                    or self._can_use_olympia_a2_free(tab, age)
+                ):
+                    self.broadcast_error("MALFORMED_MESSAGE", f"Zero-cost BUILD '{cid}' by peer {sender_pid} failed chain/production check", sender_pid)
+                    return
+
+        self.action_announcements[sender_pid] = payload
+        if self.spectator:
+            if act == "BUILD":
+                print(f"[TURN {turn}] {sender_name} BUILT: '{payload.get('card_id')}'")
+            elif act == "WONDER_STAGE":
+                print(f"[TURN {turn}] {sender_name} BUILT WONDER STAGE {payload.get('stage_index')}")
+            else:
+                print(f"[TURN {turn}] {sender_name} DISCARDED for 3 coins")
+            if set(self._live_ring()) <= set(self.action_announcements):
+                self._commit_turn_public_log()
+                self.action_announcements.clear()
+            return
         self._check_action_announce_barrier()
+
+    def _commit_turn_public_log(self):
+        """Deterministically apply all peers' ACTION_ANNOUNCEs in two passes so every peer computes identical coins/tableaus."""
+        ordered = [p for p in self._live_ring() if p in self.action_announcements]
+        trade_transfers = []
+        for pid in ordered:
+            cp = self.action_announcements[pid].get("cost_paid")
+            if isinstance(cp, dict):
+                btab = self.public_tableaus[pid]
+                for entry in cp.get("resources_bought", []):
+                    fseat, res, qty = entry.get("from_seat"), str(entry.get("resource", "")).upper(), int(entry.get("qty", 0))
+                    if isinstance(fseat, int) and 0 <= fseat < len(self.seating_order) and qty > 0:
+                        spid = self.seating_order[fseat]
+                        side = "left" if spid == self._neighbor_of(pid, -1) else "right"
+                        trade_transfers.append((pid, spid, qty * buyer_trade_price(btab, res, side)))
+
+        deferred_yellow = []
+        for pid in ordered:
+            pl = self.action_announcements[pid]
+            tab, act, age = self.public_tableaus[pid], pl["action"], pl["age"]
+            if act == "BUILD":
+                card_obj = self.card_engine.lookup_card(pl["card_id"])
+                if not card_obj:
+                    continue
+                cp = pl.get("cost_paid", {})
+                if int(cp.get("coins", 0)) == 0 and len(cp.get("resources_bought", [])) == 0:
+                    cr, rr = parse_card_cost(card_obj["cost"])
+                    if (cr > 0 or any(v > 0 for v in rr.values())) and not verify_chaining(card_obj, tab["built_cards"]) and not (cr == 0 and can_satisfy_own_resources(tab, rr)):
+                        if self._can_use_olympia_a2_free(tab, age):
+                            tab["olympia_free_age"] = age
+                tab["coins"] -= int(cp.get("coins", 0))
+                tab["built_cards"].append(card_obj)
+                sym = card_science_symbol(card_obj)
+                if sym:
+                    tab.setdefault("science_symbols", []).append(sym)
+                if card_obj.get("color") == "YELLOW":
+                    deferred_yellow.append((pid, card_obj))
+            elif act == "WONDER_STAGE":
+                cp = pl.get("cost_paid")
+                if isinstance(cp, dict):
+                    tab["coins"] -= int(cp.get("coins", 0))
+                tab["wonder_stages_built"] += 1
+                stages = tab.get("wonder_board", {}).get("stages", [])
+                idx = tab["wonder_stages_built"] - 1
+                if 0 <= idx < len(stages):
+                    tab["coins"] += immediate_wonder_stage_coins(stages[idx])
+            elif act == "DISCARD":
+                tab["coins"] += 3
+
+        for bpid, spid, tcoins in trade_transfers:
+            self.public_tableaus[bpid]["coins"] -= tcoins
+            self.public_tableaus[spid]["coins"] += tcoins
+
+        for pid, card_obj in deferred_yellow:
+            tab = self.public_tableaus[pid]
+            _, _, l_tab, r_tab = self._neighbor_tabs(pid)
+            tab["coins"] += immediate_card_coins(card_obj, tab, l_tab, r_tab)
+
+        if not self.spectator:
+            self._sync_own_from_public()
 
     @_turn_locked
     def _check_action_announce_barrier(self):
-        if (not self.spectator and self.manifest_peer_id in self.action_announcements
+        if (not self.spectator and self.state == "DEALT" and self.manifest_peer_id in self.action_announcements
                 and self._expected_peers() <= set(self.action_announcements)):
+            self._commit_turn_public_log()
             self._finalize_turn_and_pass()
 
     def _finalize_turn_and_pass(self):
@@ -1638,8 +1773,10 @@ class Peer7WDNode:
         self.turn_absent.clear()
         self.turn_phase_start = None
         self.chosen_card = None
+        self.chosen_uses_olympia_free = False
         self.revealed_this_turn = False
         self.announced_this_turn = False
+        self.last_offers_made.clear()
 
         direction = -1 if self.current_age in (1, 3) else 1
         target_pid = self._neighbor_pid(direction)      # 11.3: disconnected seats are skipped
@@ -1667,6 +1804,8 @@ class Peer7WDNode:
     def _handle_hand_pass(self, sender_pid: int, payload: dict):
         if self.spectator: return
         if payload.get("turn") == 6:
+            if payload.get("cards"):
+                self.broadcast_error("MALFORMED_MESSAGE", f"Turn 6 HAND_PASS must be empty from peer {sender_pid}", sender_pid)
             return
         # RFC 7.8 step 6: do NOT start the next turn until my own turn is finished and my own pass is sent.
         # A fast neighbour's hand can arrive while I am still resolving (e.g. waiting on a trade), so hold it.
@@ -1700,6 +1839,7 @@ class Peer7WDNode:
         self.current_hand = new_hand
         self.current_turn += 1
         self._display_hand()
+        self._drain_future_turn_messages()
 
     def _resolve_military_age_end(self):
         print(f"\n[*] Broadcasting military shields for Age {self.current_age} resolution...")
