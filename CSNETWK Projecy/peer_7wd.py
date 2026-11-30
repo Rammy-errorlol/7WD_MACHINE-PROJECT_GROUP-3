@@ -10,14 +10,24 @@ from typing import Dict, Tuple, List, Optional, Any, Set
 
 from card_engine import (
     CardDatabaseEngine,
+    buyer_trade_price,
+    can_satisfy_own_resources,
+    card_science_symbol,
     compute_all_scores,
+    compute_cheapest_trade_plan,
+    compute_tableau_shields,
+    extract_production,
+    immediate_card_coins,
+    immediate_wonder_stage_coins,
     parse_card_cost,
+    sellable_quantity,
     verify_chaining,
     sha256_hex,
     sha256_hash,
     RESOURCE_KEYS
 )
 
+MSG_ACK              = 0x00
 MSG_LOBBY_PRESENCE   = 0x01
 MSG_LOBBY_LEAVE      = 0x02
 MSG_LOBBY_START_VOTE = 0x03
@@ -46,6 +56,7 @@ MSG_GROUP_MESSAGE    = 0x19
 MSG_SPECTATOR_SYNC   = 0x20
 
 OPCODE_NAMES = {
+    0x00: "ACK",
     0x01: "LOBBY_PRESENCE", 0x02: "LOBBY_LEAVE", 0x03: "LOBBY_START_VOTE",
     0x04: "LOBBY_START_ACK", 0x05: "HELLO", 0x06: "HELLO_ACK",
     0x07: "SEED_COMMIT", 0x08: "SEED_REVEAL", 0x09: "RING_CONFIRM",
@@ -57,8 +68,12 @@ OPCODE_NAMES = {
     0x20: "SPECTATOR_SYNC"
 }
 
+LOBBY_OPCODES = {
+    MSG_LOBBY_PRESENCE, MSG_LOBBY_LEAVE, MSG_LOBBY_START_VOTE, MSG_LOBBY_START_ACK
+}
+
 UNRELIABLE_MESSAGES = {
-    MSG_LOBBY_PRESENCE, MSG_LOBBY_LEAVE, MSG_LOBBY_START_VOTE,
+    MSG_ACK, MSG_LOBBY_PRESENCE, MSG_LOBBY_LEAVE, MSG_LOBBY_START_VOTE,
     MSG_LOBBY_START_ACK, MSG_PING, MSG_PONG, MSG_DISCONNECT, MSG_SPECTATOR_SYNC
 }
 
@@ -69,6 +84,8 @@ HEADER_FORMAT = "!BBBB 16s H H I I"
 HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
 assert HEADER_SIZE == 32
 
+WINDOW_SIZE = 4             # RFC 6.1: up to 4 unacked messages in flight per channel
+T_ACK_DELAY = 0.050         # RFC 6.2 / 10: delayed bare ACK interval
 RTO_INIT = 0.200
 RTO_MAX = 3.200
 RETRY_MAX = 6
@@ -116,9 +133,13 @@ class Peer7WDNode:
         self.lobby_peer_id = os.urandom(16).hex()
         self.manifest_peer_id = 0xFFFF
 
+        self.state = "LOBBY_SEARCHING"
         self.lobby_roster: Dict[str, dict] = {}
         self.last_roster_change = time.time()
         self.seeking_start_time = time.time()
+        self.last_vote_sent_time = 0.0
+        self.forced_vote_sent = False
+        self.forced_vote_deadline: Optional[float] = None
         self.lobby_closed = False
         self.collected_start_acks: Set[str] = set()
 
@@ -129,6 +150,10 @@ class Peer7WDNode:
 
         self.channel_seq: Dict[int, int] = {}
         self.channel_highest_ack: Dict[int, int] = {}
+        self.channel_next_expected_seq: Dict[int, int] = {}
+        self.channel_rx_buffer: Dict[int, Dict[int, Tuple[int, int, Tuple[str, int], dict]]] = {}
+        self.channel_send_queue: Dict[int, List[Tuple[int, dict]]] = {}
+        self.pending_ack_deadline: Dict[int, float] = {}
         self.unacked_packets: Dict[Tuple[int, int], dict] = {}
         self.channel_rto: Dict[int, float] = {}
         self.channel_rtt: Dict[int, float] = {}
@@ -139,6 +164,10 @@ class Peer7WDNode:
         self.my_commitment = sha256_hex(self.my_nonce)
         self.collected_commits: Dict[int, str] = {}
         self.collected_reveals: Dict[int, bytes] = {}
+        self.ring_confirms: Dict[int, dict] = {}
+        self.pending_ring_confirms: Dict[int, dict] = {}
+        self.ring_confirmed = False
+        self.ring_confirm_start: Optional[float] = None
         self.shared_seed: Optional[bytes] = None
         self.seating_order: List[int] = []
         self.my_seat = 0
@@ -165,21 +194,28 @@ class Peer7WDNode:
         self.card_commits: Dict[int, str] = {}
         self.card_reveals: Dict[int, dict] = {}
         self.action_announcements: Dict[int, dict] = {}
+        self.future_card_commits: Dict[Tuple[int, int, int], dict] = {}
+        self.future_card_reveals: Dict[Tuple[int, int, int], dict] = {}
+        self.future_action_announces: Dict[Tuple[int, int, int], dict] = {}
         self.age_end_shields: Dict[int, int] = {}
+        self.pending_age_ends: Dict[Tuple[int, int], dict] = {}
         self.collected_score_reports: Dict[int, dict] = {}
         self.game_end_broadcasted = False
 
         self.resources_bought_this_turn: List[Dict[str, Any]] = []
-        self.pending_offers: Dict[int, Dict[str, int]] = {}
+        self.pending_offers: Dict[int, Dict[str, Tuple[int, int]]] = {}
+        self.last_offers_made: Dict[Tuple[int, str], Tuple[int, int]] = {}
         self.offer_event = threading.Event()
+        self.resolving_turn = False
         self.pending_seed_reveals: Dict[int, bytes] = {}
-        self.my_pass_sent = False                      # my outbound HAND_PASS for this turn has been sent
-        self.inbound_hands: List[dict] = []            # neighbour HAND_PASSes, held until my own turn is finished
+        self.my_pass_sent = False                    
+        self.inbound_hands: List[dict] = []          
         self.pending_card_reveals: Dict[int, dict] = {}
 
         self.chosen_card: Optional[Dict[str, Any]] = None
         self.chosen_action: str = "BUILD"
         self.chosen_nonce: bytes = b""
+        self.chosen_uses_olympia_free = False
         self.revealed_this_turn = False
         self.announced_this_turn = False
 
@@ -187,19 +223,19 @@ class Peer7WDNode:
         self.disconnected_peers: Set[int] = set()
         # --- DISCONNECT / liveness state (RFC 6.3, 7.9, 11.3) ---
         self.aborted = False
-        self.failed_channels: Set[int] = set()      # 6.3: our sending direction to these peers is permanently failed
-        self.incidents: Dict[str, dict] = {}        # 7.9: incident_id -> {offender, reporters, echoed, ...}
+        self.failed_channels: Set[int] = set()     
+        self.incidents: Dict[str, dict] = {}      
         self.last_pong: Dict[int, float] = {}
-        self.turn_misses: Dict[int, int] = {}       # consecutive missed CARD_COMMIT barriers per peer
-        self.turn_absent: Set[int] = set()          # peers excluded from THIS turn's barriers only
+        self.turn_misses: Dict[int, int] = {}     
+        self.turn_absent: Set[int] = set()        
         self.turn_phase_start: Optional[float] = None
         self.seed_phase_start: Optional[float] = None
         self.score_phase_start: Optional[float] = None
-        self.drop_to_pids: Set[int] = set(drop_to or [])   # TEST ONLY: swallow outgoing packets to these peers
-        self.last_heard: Dict[int, float] = {}               # 7.5: last datagram of any kind from each manifest peer
+        self.drop_to_pids: Set[int] = set(drop_to or [])  
+        self.last_heard: Dict[int, float] = {}              
         self.join_deadline: Optional[float] = None
-        self.lost_passes: Dict[int, List[dict]] = {}          # HAND_PASSes that never got through to a failed channel
-        self.last_pass: Optional[Tuple[int, dict]] = None    # (target_pid, payload) of my latest HAND_PASS
+        self.lost_passes: Dict[int, List[dict]] = {}       
+        self.last_pass: Optional[Tuple[int, dict]] = None    
         self.state_lock = threading.Lock()
         self._turn_lock = threading.RLock()
 
@@ -237,10 +273,11 @@ class Peer7WDNode:
         print(f"       Payload: {json.dumps(payload)}")
 
     def pack_packet(self, opcode: int, payload: dict, seq: int = 0, ack: int = 0, flags: int = 0) -> bytes:
-        body = json.dumps(payload).encode("utf-8")
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8") if (payload or opcode != MSG_ACK) else b""
+        sender_pid = 0xFFFF if opcode in LOBBY_OPCODES else self.manifest_peer_id
         header = struct.pack(
             HEADER_FORMAT, 1, opcode, flags, 0, self.session_id,
-            self.manifest_peer_id, len(body), seq, ack
+            sender_pid, len(body), seq, ack
         )
         return header + body
 
@@ -252,9 +289,38 @@ class Peer7WDNode:
         )
         if ver != 1:
             raise ValueError(f"Unsupported protocol version {ver}")
+        if HEADER_SIZE + plen > len(data):
+            raise ValueError("Truncated payload")
         body_bytes = data[HEADER_SIZE:HEADER_SIZE + plen]
         payload = json.loads(body_bytes.decode("utf-8")) if plen > 0 else {}
+        if not isinstance(payload, dict):
+            raise ValueError("JSON payload must be an object")
         return opcode, flags, sender_pid, sess_id, plen, seq, ack, payload
+
+    def _flush_channel_queue_locked(self, target_pid: int) -> List[Tuple[bytes, Tuple[str, int], int, int, int, int, dict]]:
+        """RFC 6.1: emit queued reliable packets up to WINDOW_SIZE (4) in flight. Must hold state_lock."""
+        to_emit = []
+        if target_pid in self.failed_channels or target_pid not in self.manifest:
+            return to_emit
+        addr = self.manifest[target_pid]
+        queue = self.channel_send_queue.setdefault(target_pid, [])
+        in_flight = sum(1 for (tp, _s) in self.unacked_packets if tp == target_pid)
+        while queue and in_flight < WINDOW_SIZE:
+            opcode, payload = queue.pop(0)
+            cur_seq = self.channel_seq.get(target_pid, 1)
+            self.channel_seq[target_pid] = cur_seq + 1
+            ack_to_piggyback = self.channel_highest_ack.get(target_pid, 0)
+            flags = FLAG_ACK if ack_to_piggyback > 0 else 0
+            if ack_to_piggyback > 0:
+                self.pending_ack_deadline.pop(target_pid, None)
+            raw = self.pack_packet(opcode, payload, seq=cur_seq, ack=ack_to_piggyback, flags=flags)
+            self.unacked_packets[(target_pid, cur_seq)] = {
+                "raw": raw, "addr": addr, "target_pid": target_pid, "opcode": opcode,
+                "retries": 0, "last_sent": time.time(), "payload": payload, "seq": cur_seq
+            }
+            in_flight += 1
+            to_emit.append((raw, addr, opcode, cur_seq, ack_to_piggyback, flags, payload))
+        return to_emit
 
     def send_reliable(self, target_pid: int, opcode: int, payload: dict):
         # RFC 6.3: once a channel has failed (or the peer is DISCONNECTED) we MUST NOT resume delivery on it.
@@ -264,22 +330,14 @@ class Peer7WDNode:
             if opcode == MSG_HAND_PASS and target_pid not in self.disconnected_peers:
                 self.lost_passes.setdefault(target_pid, []).append(payload)   # keep it: may need re-routing on DISCONNECT
             return
-        addr = self.manifest[target_pid]
 
         with self.state_lock:
-            cur_seq = self.channel_seq.get(target_pid, 1)
-            self.channel_seq[target_pid] = cur_seq + 1
-            ack_to_piggyback = self.channel_highest_ack.get(target_pid, 0)
-            flags = FLAG_ACK if ack_to_piggyback > 0 else 0
+            self.channel_send_queue.setdefault(target_pid, []).append((opcode, payload))
+            to_emit = self._flush_channel_queue_locked(target_pid)
 
-            raw = self.pack_packet(opcode, payload, seq=cur_seq, ack=ack_to_piggyback, flags=flags)
-            self.unacked_packets[(target_pid, cur_seq)] = {
-                "raw": raw, "addr": addr, "target_pid": target_pid, "opcode": opcode,
-                "retries": 0, "last_sent": time.time(), "payload": payload, "seq": cur_seq
-            }
-
-        self._raw_send(raw, addr)
-        self.log("SENT", addr, opcode, cur_seq, ack_to_piggyback, flags, payload)
+        for raw, addr, op, cur_seq, ack_num, flags, pl in to_emit:
+            self._raw_send(raw, addr)
+            self.log("SENT", addr, op, cur_seq, ack_num, flags, pl)
 
     def send_unreliable(self, addr: Tuple[str, int], opcode: int, payload: dict, ack_target: int = 0):
         flags = FLAG_ACK if ack_target > 0 else 0
@@ -291,14 +349,14 @@ class Peer7WDNode:
         self.log("SENT", addr, opcode, 0, ack_target, flags, payload)
 
     def send_bare_ack(self, target_pid: int, ack_number: int):
-        if target_pid in self.manifest:
+        if target_pid in self.manifest and ack_number > 0:
             addr = self.manifest[target_pid]
-            raw = self.pack_packet(0, {}, seq=0, ack=ack_number, flags=FLAG_ACK)
+            raw = self.pack_packet(MSG_ACK, {}, seq=0, ack=ack_number, flags=FLAG_ACK)
             try:
                 self._raw_send(raw, addr)
             except Exception:
                 pass
-            self.log("SENT", addr, 0, 0, ack_number, FLAG_ACK, {})
+            self.log("SENT", addr, MSG_ACK, 0, ack_number, FLAG_ACK, {})
 
     def broadcast_mesh(self, opcode: int, payload: dict, reliable: bool = True):
         if self.spectator:
@@ -324,6 +382,15 @@ class Peer7WDNode:
         print(f"\n[!] RAISING ERROR {code}: {detail}")
         self.broadcast_mesh(MSG_ERROR, payload)
 
+    def _close_lobby_socket(self):
+        sock = self.lobby_sock
+        self.lobby_sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
     def leave_lobby(self):
         if self.lobby_closed:
             return
@@ -333,9 +400,10 @@ class Peer7WDNode:
         targets = [("<broadcast>", self.lobby_port), ("127.0.0.1", self.lobby_port)]
         for info in list(self.lobby_roster.values()):
             targets.append((info["host"], info["port"]))
+        sock = self.lobby_sock or self.game_sock
         for dest in targets:
             try:
-                self.lobby_sock.sendto(raw, dest)
+                sock.sendto(raw, dest)
             except Exception:
                 pass
 
@@ -351,6 +419,7 @@ class Peer7WDNode:
     #  * "Marked DISCONNECTED" is a local state on each peer; the DISCONNECT message itself
     #    ({reason}) is a peer announcing ITS OWN exit (USER_QUIT / QUORUM_LOST).
     # ==================================================================
+        
     def _raw_send(self, raw: bytes, addr: Tuple[str, int]):
         """Single choke point for game-channel datagrams (lets --drop-to / 'drop' simulate a dead link)."""
         if self.drop_to_pids:
@@ -375,6 +444,12 @@ class Peer7WDNode:
             return self.manifest_peer_id
         return ring[(ring.index(self.manifest_peer_id) + offset) % len(ring)]
 
+    def _neighbor_of(self, pid: int, offset: int) -> Optional[int]:
+        ring = self._live_ring()
+        if pid not in ring or len(ring) < 2:
+            return None
+        return ring[(ring.index(pid) + offset) % len(ring)]
+
     def _expected_peers(self) -> Set[int]:
         return set(self._live_ring()) - self.turn_absent
 
@@ -390,6 +465,7 @@ class Peer7WDNode:
         if self.aborted:
             return
         self.aborted = True
+        self.state = "ABORTED"
         print(f"\n[!] QUORUM LOST: fewer than {MIN_PLAYERS} live peers remain. Session ABORTED (RFC 11.1/11.3). Press Enter to exit.")
         self.announce_exit("QUORUM_LOST")
         self.running = False
@@ -402,20 +478,22 @@ class Peer7WDNode:
             lost_passes = list(self.lost_passes.pop(pid, []))
             with self.state_lock:
                 self.failed_channels.add(pid)
+                self.channel_send_queue.pop(pid, None)
+                self.pending_ack_deadline.pop(pid, None)
                 for key in sorted(k for k in self.unacked_packets if k[0] == pid):
                     item = self.unacked_packets[key]
                     if item["opcode"] == MSG_HAND_PASS:
-                        lost_passes.append(item["payload"])      # never ACKed -> the dead seat never got it
+                        lost_passes.append(item["payload"])   
                     del self.unacked_packets[key]
             self.pending_offers.pop(pid, None)
             self.pending_seed_reveals.pop(pid, None)
+            self.pending_ring_confirms.pop(pid, None)
             self.pending_card_reveals.pop(pid, None)
             print(f"\n[!] PEER DISCONNECTED: {self._pname(pid)} (peer {pid}) | reason: {reason}")
             if len(self._live_pids()) < MIN_PLAYERS:
                 self._abort_quorum_lost()
                 return
             # 11.3: the Ring is not recomputed. Every HAND_PASS that was still un-ACKed when the seat died is lost,
-            # even if I have already advanced to my next turn, so re-send each one to the next live seat.
             for pl in lost_passes:
                 if pl.get("turn") == 6:
                     continue
@@ -429,7 +507,8 @@ class Peer7WDNode:
 
     def _recheck_everything(self):
         """A disconnect removes whatever was blocking every barrier, so re-evaluate all of them."""
-        for fn in (self._check_seed_commit_barrier, self._check_seed_reveal_barrier,
+        for fn in (self._check_hello_barrier, self._check_seed_commit_barrier,
+                   self._check_seed_reveal_barrier, self._check_ring_confirm_barrier,
                    self._check_card_commit_barrier, self._check_card_reveal_barrier,
                    self._check_action_announce_barrier, self._check_age_end_barrier,
                    self._check_score_barrier):
@@ -453,17 +532,18 @@ class Peer7WDNode:
             return
         now = time.time()
         with self._turn_lock:
-            # 7.5 / 11.1: a participant never heard from within T_JOIN_TIMEOUT is dropped before seeding
-            # (independently observable, so no corroboration); below min_players the session aborts.
-            if self.join_deadline is not None and now >= self.join_deadline:
+            # 7.5 / 11.1: a participant that never returned HELLO_ACK within T_JOIN_TIMEOUT is dropped before seeding
+            if self.state == "DISCOVERING" and self.join_deadline is not None and now >= self.join_deadline:
                 self.join_deadline = None
                 if self.shared_seed is None:
                     for p in sorted(self.manifest):
-                        if p != self.manifest_peer_id and p not in self.last_heard:
-                            print(f"[!] T_JOIN_TIMEOUT: never heard from {self._pname(p)} (peer {p})")
+                        if p != self.manifest_peer_id and p not in self.hello_acks_received:
+                            print(f"[!] T_JOIN_TIMEOUT: no HELLO_ACK from {self._pname(p)} (peer {p})")
                             self._mark_disconnected(p, "TIMEOUT")
                             if self.aborted:
                                 return
+                    if not self.aborted and self.state == "DISCOVERING":
+                        self.start_seed_ceremony()
 
             # 7.6: SEED_COMMIT / SEED_REVEAL barriers - once per session, so a SINGLE miss disconnects.
             if (self.shared_seed is None and self.seed_phase_start is not None
@@ -476,6 +556,18 @@ class Peer7WDNode:
                     self._mark_disconnected(p, "TIMEOUT")
                     if self.aborted:
                         return
+
+            # 7.6: RING_CONFIRM barrier timeout
+            if (self.shared_seed is not None and not self.ring_confirmed
+                    and self.ring_confirm_start is not None
+                    and now - self.ring_confirm_start >= T_SEED_TIMEOUT):
+                self.ring_confirm_start = now
+                for p in [p for p in self._live_ring() if p not in self.ring_confirms]:
+                    print(f"[!] T_SEED_TIMEOUT: no RING_CONFIRM from {self._pname(p)} (peer {p})")
+                    self._mark_disconnected(p, "TIMEOUT")
+                    if self.aborted:
+                        return
+                self._check_ring_confirm_barrier()
 
             # 7.8: CARD_COMMIT barrier - proceed without the silent peer this turn; TWO consecutive misses disconnect.
             if (self.turn_phase_start is not None and self.shared_seed is not None
@@ -519,7 +611,7 @@ class Peer7WDNode:
             open_ids = [i for i, inc in self.incidents.items() if inc["offender"] == pid and not inc["resolved"]]
             if open_ids:
                 for iid in open_ids:
-                    self._echo(iid)            # our own channel has exceeded RETRY_MAX: that is our corroboration
+                    self._echo(iid)         
             else:
                 self._open_incident(pid, f"channel to peer {pid} exceeded RETRY_MAX")
 
@@ -559,7 +651,7 @@ class Peer7WDNode:
         iid = payload["incident_id"]
         seat = payload.get("offending_peer")
         if isinstance(seat, int) and self.seating_order and 0 <= seat < len(self.seating_order):
-            offender = self.seating_order[seat]            # offending_peer is a SEAT (RFC 8.3)
+            offender = self.seating_order[seat]         
         else:
             offender = seat
         if offender not in self.manifest or offender == self.manifest_peer_id or offender in self.disconnected_peers:
@@ -568,7 +660,7 @@ class Peer7WDNode:
         inc["reporters"].add(sender_pid)
         if not inc["echoed"] and not inc["testing"]:
             if offender in self.failed_channels:
-                self._echo(iid)                            # our channel already exceeded RETRY_MAX
+                self._echo(iid)                      
             else:
                 inc["testing"] = True
                 threading.Thread(target=self._corroborate_by_ping, args=(iid,), daemon=True).start()
@@ -607,12 +699,10 @@ class Peer7WDNode:
         if off == self.manifest_peer_id or off in self.disconnected_peers:
             inc["resolved"] = True
             return
-        needed = set(self._live_pids()) - {off}            # every OTHER live peer must have echoed this incident_id
+        needed = set(self._live_pids()) - {off}      
         if needed and needed <= inc["reporters"]:
             inc["resolved"] = True
             print(f"[*] Incident {iid[:8]}: all {len(needed)} other live peers corroborated -> consensus on peer {off}.")
-            # Consensus reached: broadcast DISCONNECT (best-effort, 8.1). {reason} is the RFC payload; offending_peer /
-            # peer_id / incident_id are extensions (receivers ignore unknown fields) naming who the consensus is about.
             seat = self.seating_order.index(off) if off in self.seating_order else off
             self.broadcast_mesh(MSG_DISCONNECT, {"reason": "TIMEOUT", "offending_peer": seat,
                                                  "peer_id": off, "incident_id": iid}, reliable=False)
@@ -628,12 +718,13 @@ class Peer7WDNode:
         reason = payload.get("reason", "USER_QUIT")
         if sender_pid not in self.manifest:
             return
-        if self.spectator:
-            if sender_pid not in self.disconnected_peers:
-                self.disconnected_peers.add(sender_pid)
-                print(f"[SPECTATOR] {self._pname(sender_pid)} DISCONNECTED ({reason})")
-            return
         target = self._target_from_payload(payload)
+        if self.spectator:
+            who = target if target is not None else sender_pid
+            if who not in self.disconnected_peers:
+                self.disconnected_peers.add(who)
+                print(f"[SPECTATOR] {self._pname(who)} DISCONNECTED ({reason})")
+            return
         if target is None or target == sender_pid:
             # The sender announces its OWN departure (USER_QUIT / QUORUM_LOST): no consensus needed.
             print(f"\n[!] DISCONNECT received from {self._pname(sender_pid)} (peer {sender_pid}), reason={reason}")
@@ -676,13 +767,11 @@ class Peer7WDNode:
         for _attempt in range(2):
             for p in pids:
                 if not replied(p):
-                    self.send_reliable(p, MSG_RESOURCE_QUERY, {
-                        "age": self.current_age, "turn": self.current_turn, "resource": res, "quantity": qty
-                    })
+                    self.send_reliable(p, MSG_RESOURCE_QUERY, {"resource": res, "qty": qty})
             deadline = time.time() + T_RESOURCE_TIMEOUT
             while time.time() < deadline and not all(replied(p) for p in pids):
                 self.offer_event.clear()
-                self.offer_event.wait(timeout=0.1)
+                self.offer_event.wait(timeout=0.05)
             if all(replied(p) for p in pids):
                 break
         return [p for p in pids if not replied(p)]
@@ -693,8 +782,17 @@ class Peer7WDNode:
             to_resend = []
             to_exhaust = []
             newly_failed = []
+            bare_acks = []
 
             with self.state_lock:
+                # RFC 6.2: send delayed bare ACK after T_ACK_DELAY if nothing was piggybacked
+                for pid, deadline in list(self.pending_ack_deadline.items()):
+                    if now >= deadline:
+                        del self.pending_ack_deadline[pid]
+                        ack_num = self.channel_highest_ack.get(pid, 0)
+                        if ack_num > 0:
+                            bare_acks.append((pid, ack_num))
+
                 for (target_pid, seq), item in list(self.unacked_packets.items()):
                     rto = self.channel_rto.get(target_pid, RTO_INIT)
                     if now - item["last_sent"] >= rto:
@@ -703,7 +801,10 @@ class Peer7WDNode:
                             item["last_sent"] = now
                             new_rto = min(RTO_MAX, rto * 2.0)
                             self.channel_rto[target_pid] = new_rto
-                            to_resend.append(item)
+                            ack_num = self.channel_highest_ack.get(target_pid, 0)
+                            if ack_num > 0:
+                                self.pending_ack_deadline.pop(target_pid, None)
+                            to_resend.append((item, ack_num))
                         else:
                             to_exhaust.append(((target_pid, seq), item))
 
@@ -717,18 +818,24 @@ class Peer7WDNode:
                     if self.unacked_packets[key]["opcode"] == MSG_HAND_PASS:
                         self.lost_passes.setdefault(key[0], []).append(self.unacked_packets[key]["payload"])
                     del self.unacked_packets[key]
+                for tp in newly_failed:
+                    for op, pl in self.channel_send_queue.pop(tp, []):
+                        if op == MSG_HAND_PASS:
+                            self.lost_passes.setdefault(tp, []).append(pl)
 
-            for item in to_resend:
+            for pid, ack_num in bare_acks:
+                self.send_bare_ack(pid, ack_num)
+
+            for item, ack_num in to_resend:
+                flags = FLAG_RETRANSMIT | (FLAG_ACK if ack_num > 0 else 0)
                 raw_with_retx = self.pack_packet(
-                    item["opcode"], item["payload"], seq=item["seq"],
-                    ack=self.channel_highest_ack.get(item["target_pid"], 0),
-                    flags=FLAG_RETRANSMIT
+                    item["opcode"], item["payload"], seq=item["seq"], ack=ack_num, flags=flags
                 )
                 try:
                     self._raw_send(raw_with_retx, item["addr"])
                 except Exception:
                     pass
-                self.log("RETRY", item["addr"], item["opcode"], item["seq"], 0, FLAG_RETRANSMIT, item["payload"])
+                self.log("RETRY", item["addr"], item["opcode"], item["seq"], ack_num, flags, item["payload"])
 
             for tp in newly_failed:
                 try:
@@ -736,35 +843,45 @@ class Peer7WDNode:
                 except Exception as e:
                     print(f"[!] _on_channel_failed error: {type(e).__name__}: {e}")
 
-            time.sleep(0.02)
+            time.sleep(0.015)
+
+    def _send_lobby_broadcast(self, raw: bytes):
+        sock = self.lobby_sock or self.game_sock
+        for dest in (("<broadcast>", self.lobby_port), ("127.0.0.1", self.lobby_port)):
+            try:
+                sock.sendto(raw, dest)
+            except Exception:
+                pass
+        for info in list(self.lobby_roster.values()):
+            try:
+                self.game_sock.sendto(raw, (info["host"], info["port"]))
+            except Exception:
+                pass
+        for s_addr in list(self.spectator_addrs):
+            try:
+                self.game_sock.sendto(raw, s_addr)
+            except Exception:
+                pass
+        for target_port in range(9001, 9008):
+            if target_port != self.game_port:
+                try:
+                    self.game_sock.sendto(raw, ("127.0.0.1", target_port))
+                except Exception:
+                    pass
 
     def _lobby_gossip_daemon(self):
-        while self.running:
+        while self.running and not self.lobby_closed and self.state == "LOBBY_SEARCHING":
             payload = {
                 "lobby_peer_id": self.lobby_peer_id,
                 "display_name": self.display_name,
                 "host": self.host,
                 "port": self.game_port,
-                "spectator": self.spectator
             }
+            if self.spectator:
+                payload["spectator"] = True
             raw = self.pack_packet(MSG_LOBBY_PRESENCE, payload, seq=0, ack=0)
             self.log("SENT", ("<broadcast>", self.lobby_port), MSG_LOBBY_PRESENCE, 0, 0, 0, payload)
-
-            try:
-                self.lobby_sock.sendto(raw, ("<broadcast>", self.lobby_port))
-            except Exception:
-                pass
-            try:
-                self.lobby_sock.sendto(raw, ("127.0.0.1", self.lobby_port))
-            except Exception:
-                pass
-
-            for target_port in (9001, 9002, 9003, 9004, 9005):
-                if target_port != self.game_port:
-                    try:
-                        self.game_sock.sendto(raw, ("127.0.0.1", target_port))
-                    except Exception:
-                        pass
+            self._send_lobby_broadcast(raw)
 
             now = time.time()
             with self.state_lock:
@@ -772,35 +889,59 @@ class Peer7WDNode:
                 for lpid in stale:
                     del self.lobby_roster[lpid]
                     self.last_roster_change = now
+                    self.collected_start_acks.clear()
 
             if not self.spectator and not self.lobby_closed:
-                player_roster_count = sum(1 for info in self.lobby_roster.values() if not info.get("spectator", False)) + 1
-                if MIN_PLAYERS <= player_roster_count <= MAX_PLAYERS:
-                    if (now - self.last_roster_change >= T_LOBBY_QUIET) or (now - self.seeking_start_time >= T_LOBBY_TIMEOUT):
+                other_players = sum(1 for info in self.lobby_roster.values() if not info.get("spectator", False))
+                player_roster_count = other_players + 1
+                if other_players >= MAX_PLAYERS:
+                    print(f"[!] Room '{self.room_code}' already has {MAX_PLAYERS} players (RFC 7.4). Returning to IDLE.")
+                    self.leave_lobby()
+                    self.state = "IDLE"
+                    self._close_lobby_socket()
+                    return
+                if self.forced_vote_sent:
+                    if self.forced_vote_deadline is not None and now >= self.forced_vote_deadline:
+                        print("[!] Lobby failed to agree after forced final vote (T_LOBBY_TIMEOUT). Returning to IDLE.")
+                        self.leave_lobby()
+                        self.state = "IDLE"
+                        self._close_lobby_socket()
+                        return
+                elif now - self.seeking_start_time >= T_LOBBY_TIMEOUT:
+                    if MIN_PLAYERS <= player_roster_count <= MAX_PLAYERS:
+                        self.forced_vote_sent = True
+                        self.forced_vote_deadline = now + max(T_LOBBY_QUIET * 2.0, 6.0)
+                        self._propose_lobby_start()
+                    else:
+                        print(f"[!] T_LOBBY_TIMEOUT reached with {player_roster_count} player(s) (< {MIN_PLAYERS}). Leaving lobby -> IDLE.")
+                        self.leave_lobby()
+                        self.state = "IDLE"
+                        self._close_lobby_socket()
+                        return
+                elif MIN_PLAYERS <= player_roster_count <= MAX_PLAYERS:
+                    if now - self.last_roster_change >= T_LOBBY_QUIET and now - self.last_vote_sent_time >= T_LOBBY_QUIET:
                         self._propose_lobby_start()
 
             time.sleep(T_LOBBY_ANNOUNCE_INTERVAL)
 
     def _propose_lobby_start(self):
-        player_lpids = [lpid for lpid, info in self.lobby_roster.items() if not info.get("spectator", False)]
-        player_lpids.append(self.lobby_peer_id)
-        sorted_participants = sorted(player_lpids)
+        with self.state_lock:
+            player_lpids = [lpid for lpid, info in self.lobby_roster.items() if not info.get("spectator", False)]
+            player_lpids.append(self.lobby_peer_id)
+            sorted_participants = sorted(player_lpids)
+            self.last_vote_sent_time = time.time()
+            self.collected_start_acks.add(self.lobby_peer_id)
 
         payload = {"participants": sorted_participants}
         raw = self.pack_packet(MSG_LOBBY_START_VOTE, payload)
         self.log("SENT", ("<broadcast>", self.lobby_port), MSG_LOBBY_START_VOTE, 0, 0, 0, payload)
+        self._send_lobby_broadcast(raw)
 
-        targets = [("<broadcast>", self.lobby_port), ("127.0.0.1", self.lobby_port)]
-        for info in self.lobby_roster.values():
-            targets.append((info["host"], info["port"]))
-        for s_addr in self.spectator_addrs:
-            targets.append(s_addr)
-
-        for dest in targets:
-            try:
-                self.game_sock.sendto(raw, dest)
-            except Exception:
-                pass
+        p_hash = sha256_hex(json.dumps(sorted_participants, separators=(",", ":")).encode("utf-8"))
+        ack_payload = {"lobby_peer_id": self.lobby_peer_id, "participants_hash": p_hash}
+        ack_pkt = self.pack_packet(MSG_LOBBY_START_ACK, ack_payload)
+        self.log("SENT", ("<broadcast>", self.lobby_port), MSG_LOBBY_START_ACK, 0, 0, 0, ack_payload)
+        self._send_lobby_broadcast(ack_pkt)
 
     def _handle_presence_packet(self, payload: dict, addr: Tuple[str, int]):
         lpid = payload.get("lobby_peer_id")
@@ -824,11 +965,11 @@ class Peer7WDNode:
                             "turn": self.current_turn
                         }
                         self.send_unreliable(spec_tuple, MSG_SPECTATOR_SYNC, sync_data)
-            else:
+            elif not self.lobby_closed and self.state == "LOBBY_SEARCHING":
                 if lpid not in self.lobby_roster:
                     self.last_roster_change = time.time()
-                    if not self.lobby_closed:
-                        print(f"[*] Discovered Player: '{payload['display_name']}' ({payload['host']}:{payload['port']})")
+                    self.collected_start_acks.clear()
+                    print(f"[*] Discovered Player: '{payload['display_name']}' ({payload['host']}:{payload['port']})")
                 self.lobby_roster[lpid] = {
                     "display_name": payload["display_name"],
                     "host": payload["host"],
@@ -847,77 +988,80 @@ class Peer7WDNode:
                 if lpid and lpid in self.lobby_roster:
                     del self.lobby_roster[lpid]
                     self.last_roster_change = time.time()
+                    self.collected_start_acks.clear()
 
-        elif opcode == MSG_LOBBY_START_VOTE and not self.lobby_closed:
+        elif opcode == MSG_LOBBY_START_VOTE and not self.lobby_closed and self.state == "LOBBY_SEARCHING":
             proposed = payload.get("participants", [])
             if self.spectator:
                 self._finalize_lobby_and_start(proposed)
                 return
 
-            player_lpids = [lpid for lpid, info in self.lobby_roster.items() if not info.get("spectator", False)]
-            player_lpids.append(self.lobby_peer_id)
-            my_full_roster = sorted(player_lpids)
+            with self.state_lock:
+                player_lpids = [lpid for lpid, info in self.lobby_roster.items() if not info.get("spectator", False)]
+                player_lpids.append(self.lobby_peer_id)
+                my_full_roster = sorted(player_lpids)
+                matches = (proposed == my_full_roster and MIN_PLAYERS <= len(my_full_roster) <= MAX_PLAYERS)
+                if matches:
+                    self.collected_start_acks.add(self.lobby_peer_id)
+                    ready = len(self.collected_start_acks) >= len(my_full_roster)
+                else:
+                    ready = False
 
-            if proposed == my_full_roster:
-                p_hash = sha256_hex(json.dumps(proposed).encode("utf-8"))
+            if matches:
+                p_hash = sha256_hex(json.dumps(proposed, separators=(",", ":")).encode("utf-8"))
                 ack_payload = {
                     "lobby_peer_id": self.lobby_peer_id,
                     "participants_hash": p_hash
                 }
                 ack_pkt = self.pack_packet(MSG_LOBBY_START_ACK, ack_payload)
                 self.log("SENT", ("<broadcast>", self.lobby_port), MSG_LOBBY_START_ACK, 0, 0, 0, ack_payload)
-
-                targets = [("<broadcast>", self.lobby_port), ("127.0.0.1", self.lobby_port)]
-                for info in self.lobby_roster.values():
-                    targets.append((info["host"], info["port"]))
-                for s_addr in self.spectator_addrs:
-                    targets.append(s_addr)
-
-                for dest in targets:
-                    try:
-                        self.game_sock.sendto(ack_pkt, dest)
-                    except Exception:
-                        pass
-
-                self.collected_start_acks.add(self.lobby_peer_id)
-                if len(self.collected_start_acks) >= len(my_full_roster):
+                self._send_lobby_broadcast(ack_pkt)
+                if ready:
                     self._finalize_lobby_and_start(my_full_roster)
 
-        elif opcode == MSG_LOBBY_START_ACK and not self.lobby_closed:
+        elif opcode == MSG_LOBBY_START_ACK and not self.lobby_closed and self.state == "LOBBY_SEARCHING":
             if self.spectator:
                 return
-            player_lpids = [lpid for lpid, info in self.lobby_roster.items() if not info.get("spectator", False)]
-            player_lpids.append(self.lobby_peer_id)
-            my_full_roster = sorted(player_lpids)
-            expected_hash = sha256_hex(json.dumps(my_full_roster).encode("utf-8"))
+            ready = False
+            with self.state_lock:
+                player_lpids = [lpid for lpid, info in self.lobby_roster.items() if not info.get("spectator", False)]
+                player_lpids.append(self.lobby_peer_id)
+                my_full_roster = sorted(player_lpids)
+                expected_hash = sha256_hex(json.dumps(my_full_roster, separators=(",", ":")).encode("utf-8"))
+                alt_hash = sha256_hex(json.dumps(my_full_roster).encode("utf-8"))
 
-            if payload.get("participants_hash") == expected_hash:
-                ack_sender_lpid = payload.get("lobby_peer_id")
-                if ack_sender_lpid:
-                    self.collected_start_acks.add(ack_sender_lpid)
-                else:
-                    self.collected_start_acks.add(addr[0] + ":" + str(addr[1]))
-
-                if len(self.collected_start_acks) >= len(my_full_roster):
-                    self._finalize_lobby_and_start(my_full_roster)
+                if payload.get("participants_hash") in (expected_hash, alt_hash):
+                    ack_sender_lpid = payload.get("lobby_peer_id")
+                    if ack_sender_lpid and ack_sender_lpid in my_full_roster:
+                        self.collected_start_acks.add(ack_sender_lpid)
+                    elif not ack_sender_lpid:
+                        self.collected_start_acks.add(addr[0] + ":" + str(addr[1]))
+                    ready = len(self.collected_start_acks) >= len(my_full_roster)
+            if ready:
+                self._finalize_lobby_and_start(my_full_roster)
 
     def _lobby_listener(self):
-        while self.running:
+        while self.running and self.lobby_sock is not None:
             try:
                 data, addr = self.lobby_sock.recvfrom(65535)
                 opcode, flags, sender_pid, sess_id, plen, seq, ack, payload = self.unpack_packet(data)
-                if sess_id != self.session_id:
+                if sess_id != self.session_id or opcode not in LOBBY_OPCODES:
                     continue
                 if not (opcode == MSG_LOBBY_PRESENCE and payload.get("lobby_peer_id") == self.lobby_peer_id):
                     self.log("RECV", addr, opcode, seq, ack, flags, payload)
                 self._handle_lobby_packet(opcode, payload, addr)
+            except OSError:
+                break
             except Exception:
                 pass
 
+    @_turn_locked
     def _finalize_lobby_and_start(self, participants: List[str]):
         if self.lobby_closed:
             return
         self.lobby_closed = True
+        self.state = "DISCOVERING"
+        self._close_lobby_socket()
 
         for rank, lpid in enumerate(participants, start=1):
             if lpid == self.lobby_peer_id and not self.spectator:
@@ -949,19 +1093,34 @@ class Peer7WDNode:
         else:
             print("[SPECTATOR] Live monitoring active. Waiting for game to start...\n")
 
+    @_turn_locked
+    def _check_hello_barrier(self):
+        if not self.spectator and self.state == "DISCOVERING":
+            live = set(self._live_pids())
+            if live and live <= self.hello_acks_received:
+                self.join_deadline = None
+                self.start_seed_ceremony()
+
+    @_turn_locked
     def start_seed_ceremony(self):
-        if self.spectator:
+        if self.spectator or not self.lobby_closed:
             return
         if self.manifest_peer_id in self.collected_commits:
             return
+        self.state = "SEEDING"
         print("\n[*] Randomness Ceremony initiated...")
         self.collected_commits[self.manifest_peer_id] = self.my_commitment
         self.seed_phase_start = time.time()
         self.broadcast_mesh(MSG_SEED_COMMIT, {"commitment": self.my_commitment})
         self._check_seed_commit_barrier()
 
+    @_turn_locked
     def _handle_seed_commit(self, sender_pid: int, payload: dict):
-        self.collected_commits[sender_pid] = payload["commitment"]
+        commit = payload.get("commitment")
+        if not isinstance(commit, str) or len(commit) != 64:
+            self.broadcast_error("MALFORMED_MESSAGE", f"Malformed SEED_COMMIT from peer {sender_pid}", sender_pid)
+            return
+        self.collected_commits[sender_pid] = commit
         if sender_pid in self.pending_seed_reveals:      # its reveal overtook it: verify now
             self._handle_seed_reveal(sender_pid, {"nonce": self.pending_seed_reveals.pop(sender_pid).hex()})
         if not self.spectator and self.manifest_peer_id not in self.collected_commits:
@@ -977,8 +1136,16 @@ class Peer7WDNode:
                 self.broadcast_mesh(MSG_SEED_REVEAL, {"nonce": self.my_nonce.hex()})
                 self._check_seed_reveal_barrier()
 
+    @_turn_locked
     def _handle_seed_reveal(self, sender_pid: int, payload: dict):
-        nonce_bytes = bytes.fromhex(payload["nonce"])
+        try:
+            nonce_hex = payload["nonce"]
+            if not isinstance(nonce_hex, str) or len(nonce_hex) != 64:
+                raise ValueError("bad length")
+            nonce_bytes = bytes.fromhex(nonce_hex)
+        except Exception:
+            self.broadcast_error("MALFORMED_MESSAGE", f"Malformed SEED_REVEAL from peer {sender_pid}", sender_pid)
+            return
         expected_commit = self.collected_commits.get(sender_pid)
         if not expected_commit:
             # The SEED_COMMIT was lost/reordered and has not arrived yet: hold the reveal and verify it later
@@ -1014,22 +1181,28 @@ class Peer7WDNode:
                     "wonder_stages_built": 0,
                     "military_tokens": [],
                     "science_symbols": [],
-                    "wonder_board": self.all_wonders[pid]
+                    "wonder_board": self.all_wonders[pid],
+                    "olympia_free_age": 0,
                 }
 
             if not self.spectator:
                 self.my_seat = self.seating_order.index(self.manifest_peer_id)
                 self.my_wonder_board = self.all_wonders[self.manifest_peer_id]
                 self.resources[self.my_wonder_board["starting_resource"]] += 1
-                self.broadcast_mesh(MSG_RING_CONFIRM, {
+                my_confirm = {
                     "seat": self.my_seat,
-                    "seating_order": self.seating_order,
                     "wonder_board": self.my_wonder_board["board"],
                     "wonder_side": self.my_wonder_board["side"],
-                    "guilds": self.selected_guilds
-                })
-                self._deal_age(1)
+                }
+                self.ring_confirms[self.manifest_peer_id] = my_confirm
+                self.ring_confirm_start = time.time()
+                self.broadcast_mesh(MSG_RING_CONFIRM, my_confirm)
+                for spid, pl in list(self.pending_ring_confirms.items()):
+                    self.pending_ring_confirms.pop(spid, None)
+                    self._handle_ring_confirm(spid, pl)
+                self._check_ring_confirm_barrier()
             else:
+                self.state = "DEALT"
                 print("\n[SPECTATOR] Randomness Ceremony complete! Ring and Wonder boards derived:")
                 for s_idx, pid in enumerate(self.seating_order):
                     pname = self.manifest_names.get(pid, f"Player {pid}")
@@ -1037,8 +1210,10 @@ class Peer7WDNode:
                     print(f"  Seat {s_idx}: {pname:<10} | Wonder: {wb['board']} (Side {wb['side']}) | Starts with {wb['starting_resource']}")
                 print("\n[SPECTATOR] Age 1 has begun! Live monitoring card drafts...\n")
 
+    @_turn_locked
     def _handle_ring_confirm(self, sender_pid: int, payload: dict):
         if self.shared_seed is None:
+            self.pending_ring_confirms[sender_pid] = payload
             return
         expected_seat = self.seating_order.index(sender_pid) if sender_pid in self.seating_order else -1
         expected_wb = self.all_wonders.get(sender_pid, {})
@@ -1048,8 +1223,21 @@ class Peer7WDNode:
                 payload.get("seating_order", self.seating_order) != self.seating_order or
                 payload.get("guilds", self.selected_guilds) != self.selected_guilds):
             self.broadcast_error("RING_MISMATCH", f"RING_CONFIRM mismatch from peer {sender_pid}", sender_pid)
+            return
+        self.ring_confirms[sender_pid] = payload
+        self._check_ring_confirm_barrier()
+
+    @_turn_locked
+    def _check_ring_confirm_barrier(self):
+        if not self.spectator and not self.ring_confirmed and self.shared_seed is not None:
+            live = set(self._live_ring())
+            if live and live <= set(self.ring_confirms):
+                self.ring_confirmed = True
+                self.ring_confirm_start = None
+                self._deal_age(1)
 
     def _deal_age(self, age: int):
+        self.state = "DEALT"
         self.current_age = age
         self.current_turn = 1
         self.revealed_this_turn = False
@@ -1063,15 +1251,61 @@ class Peer7WDNode:
         print(f"                AGE {age} HAS COMMENCED")
         print(f"=======================================================")
         self._display_hand()
+        self._drain_future_turn_messages()
+
+    def _is_upcoming_turn(self, age: int, turn: int) -> bool:
+        if self.state == "SEEDING" and self.shared_seed is not None and age == 1 and turn == 1:
+            return True
+        if self.state == "DEALT" and age == self.current_age and turn == self.current_turn + 1 and self.current_turn < 6:
+            return True
+        if self.state in ("DEALT", "AGE_END") and age == self.current_age + 1 and turn == 1 and self.current_age < 3:
+            return True
+        return False
+
+    def _drain_future_turn_messages(self):
+        a, t = self.current_age, self.current_turn
+        for k in [k for k in list(self.future_card_commits) if k[0] == a and k[1] == t]:
+            self._handle_card_commit(k[2], self.future_card_commits.pop(k))
+        for k in [k for k in list(self.future_card_reveals) if k[0] == a and k[1] == t]:
+            self._handle_card_reveal(k[2], self.future_card_reveals.pop(k))
+        for k in [k for k in list(self.future_action_announces) if k[0] == a and k[1] == t]:
+            self._handle_action_announce(k[2], self.future_action_announces.pop(k))
+
+    def _sync_own_from_public(self):
+        tab = self.public_tableaus.get(self.manifest_peer_id)
+        if not tab:
+            return
+        self.coins = int(tab["coins"])
+        self.built_cards = list(tab["built_cards"])
+        self.wonder_stages_built = int(tab["wonder_stages_built"])
+        self.military_shields = compute_tableau_shields(tab)
+        self.military_tokens = list(tab["military_tokens"])
+        self.science_symbols = list(tab["science_symbols"])
+        fixed, _, _ = extract_production(tab)
+        self.resources = dict(fixed)
 
     def _display_hand(self):
+        self._sync_own_from_public()
         print(f"\n--- Age {self.current_age} | Turn {self.current_turn} / 6 (Seat {self.my_seat}: {self.display_name}) ---")
-        res_str = ", ".join(f"{k}:{v}" for k, v in self.resources.items() if v > 0)
-        print(f"Coins: {self.coins} | Shields: {self.military_shields} | Production: [{res_str}]")
+        fixed, c_sell, c_priv = extract_production(self.public_tableaus.get(self.manifest_peer_id, {}))
+        parts = [f"{k}:{v}" for k, v in fixed.items() if v > 0] + ["/".join(o) for o in (c_sell + c_priv)]
+        print(f"Coins: {self.coins} | Shields: {self.military_shields} | Production: [{', '.join(parts)}]")
         print(f"Cards in Hand ({len(self.current_hand)}):")
         for idx, card in enumerate(self.current_hand):
             print(f"  {idx}: {card['name']:<20} | Color: {card['color']:<6} | Cost: {card['cost']:<14} | Chain: {card['chain_from']}")
         print("To act: type 'pick <index> [BUILD / DISCARD / WONDER]'")
+
+    def _can_use_olympia_a2_free(self, tab: Dict[str, Any], age: int) -> bool:
+        wb = tab.get("wonder_board") or {}
+        return (wb.get("board") == "Olympia" and wb.get("side") == "A"
+                and int(tab.get("wonder_stages_built", 0)) >= 2
+                and int(tab.get("olympia_free_age", 0)) != age)
+
+    def _neighbor_tabs(self, pid: int):
+        l_pid, r_pid = self._neighbor_of(pid, -1), self._neighbor_of(pid, +1)
+        l_tab = self.public_tableaus.get(l_pid) if l_pid is not None and l_pid != pid else None
+        r_tab = self.public_tableaus.get(r_pid) if r_pid is not None and r_pid != pid else None
+        return l_pid, r_pid, l_tab, r_tab
 
     def trade_resource(self, direction: str, resource: str):
         if self.spectator or not self.seating_order:
@@ -1079,60 +1313,64 @@ class Peer7WDNode:
         offset = -1 if direction.lower() == "left" else 1
         target_pid = self._neighbor_pid(offset)
         res_key = resource.upper()
-        self.send_reliable(target_pid, MSG_RESOURCE_QUERY, {
-            "age": self.current_age,
-            "turn": self.current_turn,
-            "resource": res_key,
-            "quantity": 1
-        })
+        if res_key not in RESOURCE_KEYS:
+            print(f"[!] Unknown resource '{res_key}'.")
+            return
+        self.send_reliable(target_pid, MSG_RESOURCE_QUERY, {"resource": res_key, "qty": 1})
 
+    @_turn_locked
     def _handle_resource_query(self, sender_pid: int, payload: dict):
-        res_key = payload.get("resource", "").upper()
-        qty = int(payload.get("quantity", 1))
-        avail = min(qty, self.resources.get(res_key, 0))
+        res_key = str(payload.get("resource", "")).upper()
+        qty = payload.get("qty")
+        if res_key not in RESOURCE_KEYS or not isinstance(qty, int) or qty <= 0:
+            self.broadcast_error("MALFORMED_MESSAGE", f"Invalid RESOURCE_QUERY from peer {sender_pid}", sender_pid)
+            return
+        own_tab = self.public_tableaus.get(self.manifest_peer_id, {})
+        buyer_tab = self.public_tableaus.get(sender_pid, {})
+        avail = sellable_quantity(own_tab, res_key)
+        side = "left" if self._neighbor_of(sender_pid, -1) == self.manifest_peer_id else "right"
+        price = buyer_trade_price(buyer_tab, res_key, side)
+        self.last_offers_made[(sender_pid, res_key)] = (avail, price)
         self.send_reliable(sender_pid, MSG_RESOURCE_OFFER, {
-            "age": self.current_age,
-            "turn": self.current_turn,
-            "resource": res_key,
-            "available": avail
+            "resource": res_key, "qty_available": avail, "price_per_unit": price
         })
 
     def _handle_resource_offer(self, sender_pid: int, payload: dict):
-        res_key = payload.get("resource", "").upper()
-        avail = int(payload.get("available", 0))
-        self.pending_offers.setdefault(sender_pid, {})[res_key] = avail
+        res_key = str(payload.get("resource", "")).upper()
+        avail = payload.get("qty_available")
+        price = payload.get("price_per_unit")
+        if res_key not in RESOURCE_KEYS or not isinstance(avail, int) or avail < 0 or price not in (1, 2):
+            self.broadcast_error("MALFORMED_MESSAGE", f"Invalid RESOURCE_OFFER from peer {sender_pid}", sender_pid)
+            return
+        self.pending_offers.setdefault(sender_pid, {})[res_key] = (avail, price)
         self.offer_event.set()
+        if not self.resolving_turn:
+            print(f"[*] RESOURCE_OFFER from {self._pname(sender_pid)}: {avail} {res_key} @ {price} coin(s)")
 
-        if not self.revealed_this_turn and avail > 0:
-            left_pid = self._neighbor_pid(-1)
-            is_mfg = res_key in ("GLASS", "PAPYRUS", "TEXTILE")
-            unit_price = self.trade_discounts["mfg"] if is_mfg else (
-                self.trade_discounts["raw_left"] if sender_pid == left_pid else self.trade_discounts["raw_right"]
-            )
-            if self.coins >= unit_price:
-                self.coins -= unit_price
-                self.resources_bought_this_turn.append({
-                    "peer_id": sender_pid, "resource": res_key, "quantity": 1, "coins_paid": unit_price
-                })
-                self.send_reliable(sender_pid, MSG_RESOURCE_BUY, {
-                    "age": self.current_age,
-                    "turn": self.current_turn,
-                    "resource": res_key,
-                    "quantity": 1,
-                    "coins_paid": unit_price
-                })
-
+    @_turn_locked
     def _handle_resource_buy(self, sender_pid: int, payload: dict):
-        paid = int(payload.get("coins_paid", 0))
-        self.coins += paid
-        if self.manifest_peer_id in self.public_tableaus:
-            self.public_tableaus[self.manifest_peer_id]["coins"] = self.coins
-        if sender_pid in self.public_tableaus:
-            self.public_tableaus[sender_pid]["coins"] = self.public_tableaus[sender_pid].get("coins", 3) - paid
+        res_key = str(payload.get("resource", "")).upper()
+        qty = payload.get("qty")
+        coins = payload.get("coins")
+        if res_key not in RESOURCE_KEYS or not isinstance(qty, int) or qty <= 0 or not isinstance(coins, int) or coins < 0:
+            self.broadcast_error("MALFORMED_MESSAGE", f"Invalid RESOURCE_BUY from peer {sender_pid}", sender_pid)
+            return
+        last_offer = self.last_offers_made.get((sender_pid, res_key))
+        if last_offer is None or qty > last_offer[0] or coins != qty * last_offer[1]:
+            self.broadcast_error("MALFORMED_MESSAGE", f"Invalid RESOURCE_BUY vs offer from peer {sender_pid}", sender_pid)
+            return
+        print(f"[*] Sold {qty} {res_key} to {self._pname(sender_pid)} for {coins} coin(s).")
 
+    @_turn_locked
     def draft_action(self, card_idx: int, action: str = "BUILD"):
         if self.spectator:
             print("[SPECTATOR] Spectators cannot draft cards.")
+            return
+        if self.state != "DEALT":
+            print(f"[!] Cannot pick a card in state {self.state}.")
+            return
+        if self.chosen_card is not None:
+            print("[!] Already committed an action for this turn.")
             return
         if card_idx < 0 or card_idx >= len(self.current_hand):
             print("Invalid card selection.")
@@ -1146,9 +1384,41 @@ class Peer7WDNode:
             return
 
         card = self.current_hand[card_idx]
+        own_tab = self.public_tableaus[self.manifest_peer_id]
+        _, _, left_tab, right_tab = self._neighbor_tabs(self.manifest_peer_id)
+        uses_olympia_free = False
+
+        # RFC 7.9: verify affordability BEFORE CARD_COMMIT using Public Log + own coins
+        if act == "BUILD":
+            if any(c["card_id"] == card["card_id"] for c in own_tab["built_cards"]):
+                print(f"[!] Cannot BUILD '{card['name']}': duplicate structure already built.")
+                return
+            if not verify_chaining(card, own_tab["built_cards"]):
+                coins_req, res_req = parse_card_cost(card["cost"])
+                ok, tot_coins, _ = compute_cheapest_trade_plan(own_tab, left_tab, right_tab, coins_req, res_req, own_tab["coins"])
+                if not ok:
+                    if self._can_use_olympia_a2_free(own_tab, self.current_age):
+                        uses_olympia_free = True
+                        print(f"[*] Using Olympia A2 once-per-Age free build for '{card['name']}'.")
+                    else:
+                        print(f"[!] Cannot afford BUILD '{card['name']}' (Cost: {card['cost']}). Choose another card or DISCARD/WONDER.")
+                        return
+        elif act == "WONDER_STAGE":
+            stages = self.my_wonder_board.get("stages", [])
+            if own_tab["wonder_stages_built"] >= len(stages):
+                print("[!] All Wonder stages are already built.")
+                return
+            st = stages[own_tab["wonder_stages_built"]]
+            coins_req, res_req = parse_card_cost(st["cost"])
+            ok, _, _ = compute_cheapest_trade_plan(own_tab, left_tab, right_tab, coins_req, res_req, own_tab["coins"])
+            if not ok:
+                print(f"[!] Cannot afford Wonder Stage {st['stage']} (Cost: {st['cost']}).")
+                return
+
         self.chosen_card = card
         self.chosen_action = act
         self.chosen_nonce = os.urandom(32)
+        self.chosen_uses_olympia_free = uses_olympia_free
 
         token = card["card_id"].encode("utf-8") + self.chosen_action.encode("utf-8") + self.chosen_nonce
         commit_digest = sha256_hex(token)
@@ -1166,7 +1436,21 @@ class Peer7WDNode:
 
     @_turn_locked
     def _handle_card_commit(self, sender_pid: int, payload: dict):
-        self.card_commits[sender_pid] = payload["commitment"]
+        age, turn, commit = payload.get("age"), payload.get("turn"), payload.get("commitment")
+        if not isinstance(age, int) or not isinstance(turn, int) or not isinstance(commit, str) or len(commit) != 64:
+            self.broadcast_error("MALFORMED_MESSAGE", f"Malformed CARD_COMMIT from peer {sender_pid}", sender_pid)
+            return
+        if self.spectator:
+            self.current_age, self.current_turn = age, turn
+            self.card_commits[sender_pid] = commit
+            return
+        if self.state != "DEALT" or age != self.current_age or turn != self.current_turn:
+            if self._is_upcoming_turn(age, turn):
+                self.future_card_commits[(age, turn, sender_pid)] = payload
+                return
+            self.broadcast_error("OUT_OF_PHASE", f"CARD_COMMIT for Age {age} Turn {turn} in state {self.state}", sender_pid)
+            return
+        self.card_commits[sender_pid] = commit
         if sender_pid not in self.turn_absent:
             self.turn_misses[sender_pid] = 0     # 11.3: only CONSECUTIVE misses count
         early = self.pending_card_reveals.pop(sender_pid, None)
@@ -1176,7 +1460,7 @@ class Peer7WDNode:
 
     @_turn_locked
     def _check_card_commit_barrier(self):
-        if not self.spectator and self.chosen_card is not None and not self.revealed_this_turn:
+        if not self.spectator and self.state == "DEALT" and self.chosen_card is not None and not self.revealed_this_turn:
             if self._expected_peers() <= set(self.card_commits):
                 self.revealed_this_turn = True
                 self.turn_phase_start = None
@@ -1195,18 +1479,49 @@ class Peer7WDNode:
 
     @_turn_locked
     def _handle_card_reveal(self, sender_pid: int, payload: dict):
-        expected_commit = self.card_commits.get(sender_pid)
+        age, turn = payload.get("age"), payload.get("turn")
         cid = payload.get("card_id", "")
         act = payload.get("action", "")
-        nonce_bytes = bytes.fromhex(payload.get("nonce", ""))
-        if not expected_commit and not self.spectator:
+        nonce_hex = payload.get("nonce", "")
+        if not isinstance(age, int) or not isinstance(turn, int) or act not in ("BUILD", "WONDER_STAGE", "DISCARD") or not isinstance(nonce_hex, str) or len(nonce_hex) != 64:
+            self.broadcast_error("MALFORMED_MESSAGE", f"Malformed CARD_REVEAL from peer {sender_pid}", sender_pid)
+            return
+        if self.spectator:
+            self.current_age, self.current_turn = age, turn
+            self.card_reveals[sender_pid] = payload
+            return
+        if self.state != "DEALT" or age != self.current_age or turn != self.current_turn:
+            if self._is_upcoming_turn(age, turn):
+                self.future_card_reveals[(age, turn, sender_pid)] = payload
+                return
+            self.broadcast_error("OUT_OF_PHASE", f"CARD_REVEAL for Age {age} Turn {turn} in state {self.state}", sender_pid)
+            return
+        expected_commit = self.card_commits.get(sender_pid)
+        nonce_bytes = bytes.fromhex(nonce_hex)
+        if not expected_commit:
             self.pending_card_reveals[sender_pid] = payload   # commit not here yet: verify once it arrives
             return
-        if expected_commit and cid:
+        if act == "BUILD":
+            if not isinstance(cid, str) or not cid:
+                self.broadcast_error("MALFORMED_MESSAGE", f"BUILD CARD_REVEAL missing card_id from peer {sender_pid}", sender_pid)
+                return
             token = cid.encode("utf-8") + act.encode("utf-8") + nonce_bytes
             if sha256_hex(token) != expected_commit:
                 self.broadcast_error("COMMITMENT_MISMATCH", f"CARD_REVEAL mismatch from peer {sender_pid}", sender_pid)
                 return
+            # RFC 7.9: verify revealed BUILD is affordable from Public Log
+            card_def = self.card_engine.lookup_card(cid)
+            if card_def is None:
+                self.broadcast_error("MALFORMED_MESSAGE", f"Unknown card_id '{cid}' from peer {sender_pid}", sender_pid)
+                return
+            stab = self.public_tableaus.get(sender_pid)
+            if stab is not None and not verify_chaining(card_def, stab["built_cards"]) and not self._can_use_olympia_a2_free(stab, age):
+                _, _, l_tab, r_tab = self._neighbor_tabs(sender_pid)
+                cr, rr = parse_card_cost(card_def["cost"])
+                ok, _, _ = compute_cheapest_trade_plan(stab, l_tab, r_tab, cr, rr, stab["coins"])
+                if not ok:
+                    self.broadcast_error("MALFORMED_MESSAGE", f"Unaffordable BUILD '{cid}' revealed by peer {sender_pid}", sender_pid)
+                    return
         self.card_reveals[sender_pid] = payload
         self._check_card_reveal_barrier()
 
@@ -1217,163 +1532,238 @@ class Peer7WDNode:
                 self.announced_this_turn = True
                 threading.Thread(target=self._execute_resolve_and_announce, daemon=True).start()
 
-    def _acquire_missing_resources(self, res_req: Dict[str, int], coins_req: int) -> bool:
-        bought_counts = {r: 0 for r in RESOURCE_KEYS}
-        for b in self.resources_bought_this_turn:
-            bought_counts[b["resource"]] = bought_counts.get(b["resource"], 0) + b["quantity"]
+    def _acquire_missing_resources(self, res_req: Dict[str, int], coins_req: int) -> Tuple[bool, bool, List[Dict[str, Any]]]:
+        """RFC 7.9 trading during RESOLVE. Returns (ok, had_timeout, resources_bought_rfc)."""
+        own_tab = self.public_tableaus[self.manifest_peer_id]
+        left_pid, right_pid, left_tab, right_tab = self._neighbor_tabs(self.manifest_peer_id)
+        ok, _, initial_plan = compute_cheapest_trade_plan(own_tab, left_tab, right_tab, coins_req, res_req, own_tab["coins"])
+        if not ok:
+            return False, False, []
+        if not initial_plan:
+            return True, False, []
 
-        deficit = {
-            r: max(0, amt - self.resources.get(r, 0) - bought_counts.get(r, 0))
-            for r, amt in res_req.items()
-        }
-        if sum(deficit.values()) == 0:
-            return self.coins >= coins_req
-
-        left_pid = self._neighbor_pid(-1)
-        right_pid = self._neighbor_pid(+1)
         self.pending_offers.clear()
+        silent_peers: Set[int] = set()
+        side_to_pid = {"left": left_pid, "right": right_pid}
 
-        for r, need in deficit.items():
-            if need > 0:
-                queried = [p for p in dict.fromkeys((left_pid, right_pid))
-                           if p != self.manifest_peer_id
-                           and p not in self.failed_channels and p not in self.disconnected_peers]
-                silent = self._query_neighbors(queried, r, need)
+        for r in {r for (_, r, _, _) in initial_plan}:
+            targets = [(side_to_pid[side], qty) for (side, rp, qty, _) in initial_plan
+                       if rp == r and side_to_pid[side] not in (None, self.manifest_peer_id)
+                       and side_to_pid[side] not in self.failed_channels
+                       and side_to_pid[side] not in self.disconnected_peers
+                       and side_to_pid[side] not in silent_peers]
+            if targets:
+                qpids = list(dict.fromkeys(p for p, _ in targets))
+                silent = self._query_neighbors(qpids, r, max(q for _, q in targets))
                 for sp in silent:
-                    # 7.9: private, directed timeout -> open an incident; NEVER disconnect unilaterally.
+                    silent_peers.add(sp)
                     self._open_incident(sp, f"no RESOURCE_OFFER for {r} within T_RESOURCE_TIMEOUT (after one re-send)")
 
-                is_mfg = r in ("GLASS", "PAPYRUS", "TEXTILE")
-                neighbors = sorted(
-                    [(left_pid, self.trade_discounts["mfg"] if is_mfg else self.trade_discounts["raw_left"]),
-                     (right_pid, self.trade_discounts["mfg"] if is_mfg else self.trade_discounts["raw_right"])],
-                    key=lambda x: x[1]
-                )
-                rem = need
-                for npid, uprice in neighbors:
-                    avail = self.pending_offers.get(npid, {}).get(r, 0)
-                    take = min(rem, avail)
-                    if take > 0 and (self.coins - coins_req) >= take * uprice:
-                        paid = take * uprice
-                        self.coins -= paid
-                        rem -= take
-                        self.resources_bought_this_turn.append({"peer_id": npid, "resource": r, "quantity": take, "coins_paid": paid})
-                        self.send_reliable(npid, MSG_RESOURCE_BUY, {
-                            "age": self.current_age, "turn": self.current_turn,
-                            "resource": r, "quantity": take, "coins_paid": paid
-                        })
-                if rem > 0:
-                    return False
-        return self.coins >= coins_req
+        allow_l = left_pid is not None and left_pid not in silent_peers and left_pid not in self.failed_channels
+        allow_r = right_pid is not None and right_pid not in silent_peers and right_pid not in self.failed_channels
+        ok2, _, final_plan = compute_cheapest_trade_plan(
+            own_tab, left_tab, right_tab, coins_req, res_req, own_tab["coins"], allow_left=allow_l, allow_right=allow_r
+        )
+        if not ok2:
+            return False, bool(silent_peers), []
+
+        for side, r, qty, _ in final_plan:
+            npid = side_to_pid[side]
+            if npid is None:
+                return False, bool(silent_peers), []
+            if r not in self.pending_offers.get(npid, {}):
+                if self._query_neighbors([npid], r, qty):
+                    silent_peers.add(npid)
+                    self._open_incident(npid, f"no RESOURCE_OFFER for {r} within T_RESOURCE_TIMEOUT (after one re-send)")
+                    return False, True, []
+
+        bought_rfc, spent = [], 0
+        for side, r, qty, _ in final_plan:
+            npid = side_to_pid[side]
+            avail, price = self.pending_offers.get(npid, {}).get(r, (0, 2))
+            if qty > avail or spent + qty * price + coins_req > own_tab["coins"]:
+                return False, bool(silent_peers), []
+            cost = qty * price
+            spent += cost
+            self.send_reliable(npid, MSG_RESOURCE_BUY, {"resource": r, "qty": qty, "coins": cost})
+            bought_rfc.append({"from_seat": self.seating_order.index(npid), "resource": r, "qty": qty})
+        return True, bool(silent_peers), bought_rfc
 
     def _execute_resolve_and_announce(self):
-        card = self.chosen_card
-        action = self.chosen_action
-        self.current_hand = [c for c in self.current_hand if c["instance_id"] != card["instance_id"]]
+        with self._turn_lock:
+            card, action, use_oly = self.chosen_card, self.chosen_action, self.chosen_uses_olympia_free
+            if card is None:
+                return
+            self.current_hand = [c for c in self.current_hand if c["instance_id"] != card["instance_id"]]
+            self.resolving_turn = True
+
+        own_tab = self.public_tableaus[self.manifest_peer_id]
+        bought_rfc, coins_paid = [], 0
 
         if action == "BUILD":
-            coins_req, res_req = parse_card_cost(card["cost"])
-            is_chained = verify_chaining(card, self.built_cards)
-            if not is_chained and not self._acquire_missing_resources(res_req, coins_req):
-                action = "DISCARD"
-
-        announce_payload = {
-            "action": action,
-            "age": self.current_age,
-            "turn": self.current_turn,
-            "peer_name": self.display_name
-        }
-
-        if action == "BUILD":
-            coins_req, _ = parse_card_cost(card["cost"])
-            is_chained = verify_chaining(card, self.built_cards)
-            cost_paid = {
-                "coins": 0 if is_chained else coins_req,
-                "resources_bought": list(self.resources_bought_this_turn)
-            }
-
-            self.coins -= cost_paid["coins"]
-            self.built_cards.append(card)
-            self._apply_card_effects(card)
-
-            announce_payload["card_id"] = card["card_id"]
-            announce_payload["cost_paid"] = cost_paid
-
+            if not (verify_chaining(card, own_tab["built_cards"]) or use_oly):
+                coins_req, res_req = parse_card_cost(card["cost"])
+                ok, timed_out, bought_rfc = self._acquire_missing_resources(res_req, coins_req)
+                if not ok:
+                    if timed_out:
+                        print("[*] Neighbor timed out on RESOURCE_QUERY -> falling back to DISCARD for +3 coins (RFC 7.9).")
+                    action, coins_paid, bought_rfc = "DISCARD", 0, []
+                else:
+                    coins_paid = coins_req
         elif action == "WONDER_STAGE":
-            self.wonder_stages_built += 1
-            announce_payload["stage_index"] = self.wonder_stages_built
+            st = self.my_wonder_board["stages"][own_tab["wonder_stages_built"]]
+            coins_req, res_req = parse_card_cost(st["cost"])
+            ok, timed_out, bought_rfc = self._acquire_missing_resources(res_req, coins_req)
+            if not ok:
+                if timed_out:
+                    print("[*] Neighbor timed out on RESOURCE_QUERY for Wonder Stage -> DISCARD for +3 coins (RFC 7.9).")
+                action, coins_paid, bought_rfc = "DISCARD", 0, []
+            else:
+                coins_paid = coins_req
 
-        elif action == "DISCARD":
-            self.coins += 3
+        with self._turn_lock:
+            self.resolving_turn = False
+            announce_payload: Dict[str, Any] = {
+                "action": action, "age": self.current_age, "turn": self.current_turn, "peer_name": self.display_name
+            }
+            if action == "BUILD":
+                announce_payload["card_id"] = card["card_id"]
+                announce_payload["cost_paid"] = {"coins": coins_paid, "resources_bought": bought_rfc}
+            elif action == "WONDER_STAGE":
+                announce_payload["stage_index"] = own_tab["wonder_stages_built"] + 1
+                if bought_rfc or coins_paid > 0:
+                    announce_payload["cost_paid"] = {"coins": coins_paid, "resources_bought": bought_rfc}
 
-        self.resources_bought_this_turn.clear()
-        self.action_announcements[self.manifest_peer_id] = announce_payload
-        self.broadcast_mesh(MSG_ACTION_ANNOUNCE, announce_payload)
-        self._check_action_announce_barrier()
-
-    def _apply_card_effects(self, card: Dict[str, Any]):
-        eff = card.get("effect", "")
-        color = card.get("color", "")
-        if color == "RED":
-            shields = 1 if "1 Shield" in eff else 2 if "2 Shields" in eff else 3
-            self.military_shields += shields
-        elif color in ("BROWN", "GREY"):
-            for r in RESOURCE_KEYS:
-                if f"Produces 1 {r.capitalize()}" in eff or f"Produces 1 {r}" in eff:
-                    self.resources[r] += 1
-        elif color == "YELLOW":
-            if "3 coins" in eff:
-                self.coins += 3
-            elif "West Trading Post" in card["name"]:
-                self.trade_discounts["raw_left"] = 1
-            elif "East Trading Post" in card["name"]:
-                self.trade_discounts["raw_right"] = 1
-            elif "Marketplace" in card["name"]:
-                self.trade_discounts["mfg"] = 1
-        elif color == "GREEN":
-            sym = "TABLET" if "Tablet" in eff else "COMPASS" if "Compass" in eff else "GEAR"
-            self.science_symbols.append(sym)
+            self.action_announcements[self.manifest_peer_id] = announce_payload
+            self.broadcast_mesh(MSG_ACTION_ANNOUNCE, announce_payload)
+            self._check_action_announce_barrier()
 
     @_turn_locked
     def _handle_action_announce(self, sender_pid: int, payload: dict):
-        self.action_announcements[sender_pid] = payload
-        act = payload.get("action")
+        act, age, turn = payload.get("action"), payload.get("age"), payload.get("turn")
+        if act not in ("BUILD", "WONDER_STAGE", "DISCARD") or not isinstance(age, int) or not isinstance(turn, int):
+            self.broadcast_error("MALFORMED_MESSAGE", f"Malformed ACTION_ANNOUNCE from peer {sender_pid}", sender_pid)
+            return
+        if self.spectator:
+            if (age, turn) != (self.current_age, self.current_turn):
+                if self.action_announcements:
+                    self._commit_turn_public_log()
+                    self.action_announcements.clear()
+                self.current_age, self.current_turn = age, turn
+        elif self.state != "DEALT" or age != self.current_age or turn != self.current_turn:
+            if self._is_upcoming_turn(age, turn):
+                self.future_action_announces[(age, turn, sender_pid)] = payload
+                return
+            self.broadcast_error("OUT_OF_PHASE", f"ACTION_ANNOUNCE for Age {age} Turn {turn} in state {self.state}", sender_pid)
+            return
+
         sender_name = payload.get("peer_name", self.manifest_names.get(sender_pid, f"Player {sender_pid}"))
         self.manifest_names[sender_pid] = sender_name
-
         tab = self.public_tableaus.setdefault(sender_pid, {
             "built_cards": [], "coins": 3, "wonder_stages_built": 0,
-            "military_tokens": [], "science_symbols": []
+            "military_tokens": [], "science_symbols": [],
+            "wonder_board": self.all_wonders.get(sender_pid, {}), "olympia_free_age": 0
         })
-        if act == "BUILD":
-            cid = payload.get("card_id")
-            card_obj = self.card_engine.lookup_card(cid) or {"card_id": cid, "color": "UNKNOWN", "effect": ""}
-            cost_paid = payload.get("cost_paid", {})
-            tab["coins"] = tab.get("coins", 3) - int(cost_paid.get("coins", 0))
-            if card_obj.get("color") == "YELLOW" and "3 coins" in card_obj.get("effect", ""):
-                tab["coins"] += 3
-            elif card_obj.get("color") == "GREEN":
-                eff = card_obj.get("effect", "")
-                sym = "TABLET" if "Tablet" in eff else "COMPASS" if "Compass" in eff else "GEAR"
-                tab.setdefault("science_symbols", []).append(sym)
-            tab["built_cards"].append(card_obj)
-            if self.spectator:
-                print(f"[TURN {payload.get('turn')}] {sender_name} BUILT: '{cid}'")
-        elif act == "WONDER_STAGE":
-            tab["wonder_stages_built"] += 1
-            if self.spectator:
-                print(f"[TURN {payload.get('turn')}] {sender_name} BUILT WONDER STAGE {tab['wonder_stages_built']}")
-        elif act == "DISCARD":
-            tab["coins"] += 3
-            if self.spectator:
-                print(f"[TURN {payload.get('turn')}] {sender_name} DISCARDED for 3 coins")
 
+        if act == "BUILD":
+            cid, cp = payload.get("card_id"), payload.get("cost_paid")
+            if not isinstance(cid, str) or not isinstance(cp, dict):
+                self.broadcast_error("MALFORMED_MESSAGE", f"BUILD ACTION_ANNOUNCE missing card_id/cost_paid from peer {sender_pid}", sender_pid)
+                return
+            card_obj = self.card_engine.lookup_card(cid)
+            if card_obj is None:
+                self.broadcast_error("MALFORMED_MESSAGE", f"Unknown card_id '{cid}' from peer {sender_pid}", sender_pid)
+                return
+            # RFC 7.8 step 5: verify chain_from / own production / Olympia A2 when cost_paid is zero
+            if int(cp.get("coins", 0)) == 0 and len(cp.get("resources_bought", [])) == 0:
+                cr, rr = parse_card_cost(card_obj["cost"])
+                if (cr > 0 or any(v > 0 for v in rr.values())) and not (
+                    verify_chaining(card_obj, tab["built_cards"])
+                    or (cr == 0 and can_satisfy_own_resources(tab, rr))
+                    or self._can_use_olympia_a2_free(tab, age)
+                ):
+                    self.broadcast_error("MALFORMED_MESSAGE", f"Zero-cost BUILD '{cid}' by peer {sender_pid} failed chain/production check", sender_pid)
+                    return
+
+        self.action_announcements[sender_pid] = payload
+        if self.spectator:
+            if act == "BUILD":
+                print(f"[TURN {turn}] {sender_name} BUILT: '{payload.get('card_id')}'")
+            elif act == "WONDER_STAGE":
+                print(f"[TURN {turn}] {sender_name} BUILT WONDER STAGE {payload.get('stage_index')}")
+            else:
+                print(f"[TURN {turn}] {sender_name} DISCARDED for 3 coins")
+            if set(self._live_ring()) <= set(self.action_announcements):
+                self._commit_turn_public_log()
+                self.action_announcements.clear()
+            return
         self._check_action_announce_barrier()
+
+    def _commit_turn_public_log(self):
+        """Deterministically apply all peers' ACTION_ANNOUNCEs in two passes so every peer computes identical coins/tableaus."""
+        ordered = [p for p in self._live_ring() if p in self.action_announcements]
+        trade_transfers = []
+        for pid in ordered:
+            cp = self.action_announcements[pid].get("cost_paid")
+            if isinstance(cp, dict):
+                btab = self.public_tableaus[pid]
+                for entry in cp.get("resources_bought", []):
+                    fseat, res, qty = entry.get("from_seat"), str(entry.get("resource", "")).upper(), int(entry.get("qty", 0))
+                    if isinstance(fseat, int) and 0 <= fseat < len(self.seating_order) and qty > 0:
+                        spid = self.seating_order[fseat]
+                        side = "left" if spid == self._neighbor_of(pid, -1) else "right"
+                        trade_transfers.append((pid, spid, qty * buyer_trade_price(btab, res, side)))
+
+        deferred_yellow = []
+        for pid in ordered:
+            pl = self.action_announcements[pid]
+            tab, act, age = self.public_tableaus[pid], pl["action"], pl["age"]
+            if act == "BUILD":
+                card_obj = self.card_engine.lookup_card(pl["card_id"])
+                if not card_obj:
+                    continue
+                cp = pl.get("cost_paid", {})
+                if int(cp.get("coins", 0)) == 0 and len(cp.get("resources_bought", [])) == 0:
+                    cr, rr = parse_card_cost(card_obj["cost"])
+                    if (cr > 0 or any(v > 0 for v in rr.values())) and not verify_chaining(card_obj, tab["built_cards"]) and not (cr == 0 and can_satisfy_own_resources(tab, rr)):
+                        if self._can_use_olympia_a2_free(tab, age):
+                            tab["olympia_free_age"] = age
+                tab["coins"] -= int(cp.get("coins", 0))
+                tab["built_cards"].append(card_obj)
+                sym = card_science_symbol(card_obj)
+                if sym:
+                    tab.setdefault("science_symbols", []).append(sym)
+                if card_obj.get("color") == "YELLOW":
+                    deferred_yellow.append((pid, card_obj))
+            elif act == "WONDER_STAGE":
+                cp = pl.get("cost_paid")
+                if isinstance(cp, dict):
+                    tab["coins"] -= int(cp.get("coins", 0))
+                tab["wonder_stages_built"] += 1
+                stages = tab.get("wonder_board", {}).get("stages", [])
+                idx = tab["wonder_stages_built"] - 1
+                if 0 <= idx < len(stages):
+                    tab["coins"] += immediate_wonder_stage_coins(stages[idx])
+            elif act == "DISCARD":
+                tab["coins"] += 3
+
+        for bpid, spid, tcoins in trade_transfers:
+            self.public_tableaus[bpid]["coins"] -= tcoins
+            self.public_tableaus[spid]["coins"] += tcoins
+
+        for pid, card_obj in deferred_yellow:
+            tab = self.public_tableaus[pid]
+            _, _, l_tab, r_tab = self._neighbor_tabs(pid)
+            tab["coins"] += immediate_card_coins(card_obj, tab, l_tab, r_tab)
+
+        if not self.spectator:
+            self._sync_own_from_public()
 
     @_turn_locked
     def _check_action_announce_barrier(self):
-        if (not self.spectator and self.manifest_peer_id in self.action_announcements
+        if (not self.spectator and self.state == "DEALT" and self.manifest_peer_id in self.action_announcements
                 and self._expected_peers() <= set(self.action_announcements)):
+            self._commit_turn_public_log()
             self._finalize_turn_and_pass()
 
     def _finalize_turn_and_pass(self):
@@ -1384,8 +1774,10 @@ class Peer7WDNode:
         self.turn_absent.clear()
         self.turn_phase_start = None
         self.chosen_card = None
+        self.chosen_uses_olympia_free = False
         self.revealed_this_turn = False
         self.announced_this_turn = False
+        self.last_offers_made.clear()
 
         direction = -1 if self.current_age in (1, 3) else 1
         target_pid = self._neighbor_pid(direction)      # 11.3: disconnected seats are skipped
@@ -1413,12 +1805,13 @@ class Peer7WDNode:
     def _handle_hand_pass(self, sender_pid: int, payload: dict):
         if self.spectator: return
         if payload.get("turn") == 6:
+            if payload.get("cards"):
+                self.broadcast_error("MALFORMED_MESSAGE", f"Turn 6 HAND_PASS must be empty from peer {sender_pid}", sender_pid)
             return
         # RFC 7.8 step 6: do NOT start the next turn until my own turn is finished and my own pass is sent.
-        # A fast neighbour's hand can arrive while I am still resolving (e.g. waiting on a trade), so hold it.
         key = (payload.get("age"), payload.get("turn"))
         if any((h.get("age"), h.get("turn")) == key for h in self.inbound_hands):
-            return                                   # duplicate (e.g. original + re-routed copy)
+            return  
         self.inbound_hands.append(payload)
         self._try_advance_turn()
 
@@ -1446,52 +1839,79 @@ class Peer7WDNode:
         self.current_hand = new_hand
         self.current_turn += 1
         self._display_hand()
+        self._drain_future_turn_messages()
 
     def _resolve_military_age_end(self):
-        print(f"\n[*] Broadcasting military shields for Age {self.current_age} resolution...")
+        self.state = "AGE_END"
+        self._sync_own_from_public()
+        self.military_shields = compute_tableau_shields(self.public_tableaus[self.manifest_peer_id])
+        print(f"\n[*] Broadcasting military shields ({self.military_shields}) for Age {self.current_age} resolution...")
         self.age_end_shields[self.manifest_peer_id] = self.military_shields
         self.broadcast_mesh(MSG_AGE_END, {
             "age": self.current_age,
             "shields": self.military_shields,
             "peer_name": self.display_name
         })
+        for (spid, age_k), pl in list(self.pending_age_ends.items()):
+            if age_k == self.current_age:
+                self.pending_age_ends.pop((spid, age_k), None)
+                self._handle_age_end(spid, pl)
         self._check_age_end_barrier()
 
     @_turn_locked
     def _handle_age_end(self, sender_pid: int, payload: dict):
-        self.age_end_shields[sender_pid] = payload["shields"]
+        age, shields = payload.get("age"), payload.get("shields")
+        if age not in (1, 2, 3) or not isinstance(shields, int) or shields < 0:
+            self.broadcast_error("MALFORMED_MESSAGE", f"Malformed AGE_END from peer {sender_pid}", sender_pid)
+            return
+        if not self.spectator:
+            if self.state == "DEALT" and age == self.current_age and self.current_turn == 6:
+                self.pending_age_ends[(sender_pid, age)] = payload
+                return
+            if self.state != "AGE_END" or age != self.current_age:
+                self.broadcast_error("AGE_MISMATCH", f"AGE_END for Age {age} in state {self.state} (Age {self.current_age})", sender_pid)
+                return
+            expected = compute_tableau_shields(self.public_tableaus.get(sender_pid, {}))
+            if shields != expected:
+                self.broadcast_error("AGE_MISMATCH", f"Shield mismatch from peer {sender_pid}: reported {shields}, expected {expected}", sender_pid)
+                return
+        self.age_end_shields[sender_pid] = shields
 
-        if self.spectator and len(self.age_end_shields) == len(self.seating_order):
-            print(f"\n[SPECTATOR] Age {payload.get('age')} Ended! Military Results:")
+        if self.spectator and len(self.age_end_shields) >= len(self._live_ring()):
+            print(f"\n[SPECTATOR] Age {age} Ended! Military Results:")
             for pid, sh in self.age_end_shields.items():
                 pname = self.manifest_names.get(pid, f"Player {pid}")
                 print(f"  {pname}: {sh} shields")
+            self._apply_military_tokens(age)
             self.age_end_shields.clear()
+            return
 
         self._check_age_end_barrier()
+
+    def _apply_military_tokens(self, age: int):
+        live = self._live_ring()
+        k = len(live)
+        win_vp = 1 if age == 1 else 3 if age == 2 else 5
+        for seat_idx, pid in enumerate(live):
+            l_pid = live[(seat_idx - 1) % k]
+            r_pid = live[(seat_idx + 1) % k]
+            toks = self.public_tableaus[pid].setdefault("military_tokens", [])
+            if self.age_end_shields[pid] > self.age_end_shields[l_pid]:
+                toks.append(win_vp)
+            elif self.age_end_shields[pid] < self.age_end_shields[l_pid]:
+                toks.append(-1)
+            if self.age_end_shields[pid] > self.age_end_shields[r_pid]:
+                toks.append(win_vp)
+            elif self.age_end_shields[pid] < self.age_end_shields[r_pid]:
+                toks.append(-1)
 
     @_turn_locked
     def _check_age_end_barrier(self):
         live = self._live_ring()
-        if (not self.spectator and live and set(live) <= set(self.age_end_shields)
+        if (not self.spectator and self.state == "AGE_END" and live and set(live) <= set(self.age_end_shields)
                 and self.manifest_peer_id in self.age_end_shields):
-            k = len(live)          # disconnected peers are excluded from military comparisons (11.3)
-            win_vp = 1 if self.current_age == 1 else 3 if self.current_age == 2 else 5
-
-            for seat_idx, pid in enumerate(live):
-                l_pid = live[(seat_idx - 1) % k]
-                r_pid = live[(seat_idx + 1) % k]
-                toks = self.public_tableaus[pid].setdefault("military_tokens", [])
-                if self.age_end_shields[pid] > self.age_end_shields[l_pid]:
-                    toks.append(win_vp)
-                elif self.age_end_shields[pid] < self.age_end_shields[l_pid]:
-                    toks.append(-1)
-                if self.age_end_shields[pid] > self.age_end_shields[r_pid]:
-                    toks.append(win_vp)
-                elif self.age_end_shields[pid] < self.age_end_shields[r_pid]:
-                    toks.append(-1)
-
-            self.military_tokens = list(self.public_tableaus[self.manifest_peer_id]["military_tokens"])
+            self._apply_military_tokens(self.current_age)
+            self._sync_own_from_public()
             self.age_end_shields.clear()
             if self.current_age < 3:
                 self._deal_age(self.current_age + 1)
@@ -1499,25 +1919,26 @@ class Peer7WDNode:
                 self._compute_and_broadcast_scores()
 
     def _compute_and_broadcast_scores(self):
+        self.state = "SCORING"
+        self._sync_own_from_public()
         print("\n[*] Game End: Computing 7-category independent final scores (RFC 7.11)...")
-        self.public_tableaus[self.manifest_peer_id] = {
-            "coins": self.coins,
-            "military_tokens": self.military_tokens,
-            "wonder_stages_built": self.wonder_stages_built,
-            "built_cards": self.built_cards,
-            "science_symbols": self.science_symbols,
-            "wonder_board": self.my_wonder_board
-        }
-
         all_computed = compute_all_scores(self._live_ring(), self.public_tableaus)
         my_report = all_computed[self.manifest_peer_id]
         self.collected_score_reports[self.manifest_peer_id] = my_report
         self.broadcast_mesh(MSG_SCORE_REPORT, my_report)
-        self.score_phase_start = time.time()     # start the T_SCORE_TIMEOUT window
+        self.score_phase_start = time.time()  
         self._check_score_barrier()
 
     @_turn_locked
     def _handle_score_report(self, sender_pid: int, payload: dict):
+        required = ("military", "treasury", "wonder", "civilian", "scientific", "commercial", "guilds", "total")
+        if any(not isinstance(payload.get(k), int) for k in required):
+            self.broadcast_error("MALFORMED_MESSAGE", f"Malformed SCORE_REPORT from peer {sender_pid}", sender_pid)
+            return
+        if not self.spectator and self.state not in ("AGE_END", "SCORING", "DONE"):
+            if not (self.state == "DEALT" and self.current_age == 3 and self.current_turn == 6):
+                self.broadcast_error("OUT_OF_PHASE", f"SCORE_REPORT from peer {sender_pid} in state {self.state}", sender_pid)
+                return
         self.collected_score_reports[sender_pid] = payload
         self._check_score_barrier()
 
@@ -1525,22 +1946,24 @@ class Peer7WDNode:
     def _check_score_barrier(self):
         live = self._live_ring()
         if (live and set(live) <= set(self.collected_score_reports) and not self.game_end_broadcasted
-                and (self.spectator or self.manifest_peer_id in self.collected_score_reports)):
+                and (self.spectator or (self.state == "SCORING" and self.manifest_peer_id in self.collected_score_reports))):
             # disconnected peers are excluded from the cross-check and from GAME_END's final_scores (7.11)
             reports = {p: r for p, r in self.collected_score_reports.items() if p in live}
             if not self.spectator:
                 expected_all = compute_all_scores(live, self.public_tableaus)
-                cats = ("military", "wonder", "civilian", "scientific", "commercial", "guilds")
+                cats = ("military", "treasury", "wonder", "civilian", "scientific", "commercial", "guilds")
                 for pid, reported in reports.items():
                     exp = expected_all.get(pid, {})
                     bad = [c for c in cats if reported.get(c) != exp.get(c)]
-                    if sum(reported.get(c, 0) for c in cats + ("treasury",)) != reported.get("total"):
+                    if sum(reported.get(c, 0) for c in cats) != reported.get("total"):
                         bad.append("total != sum of categories")
                     if bad:
                         self.broadcast_error("SCORE_MISMATCH", f"SCORE_REPORT mismatch from peer {pid}: {bad}", pid)
                         return
 
             self.game_end_broadcasted = True
+            self.score_phase_start = None
+            self.state = "DONE"
             print("\n======================= FINAL SCOREBOARD =======================")
             ranked = []
             for pid, sc in reports.items():
@@ -1585,98 +2008,158 @@ class Peer7WDNode:
             print(f"{seat_str:<10}: {pname:<10} | Built Structures: {b_cnt:2} | Wonder Stages: {w_st} | Coins: {c}")
         print("==========================================================\n")
 
+    def _dispatch_message(self, opcode: int, sender_pid: int, addr: Tuple[str, int], payload: dict):
+        if opcode == MSG_ACK:
+            return
+        if sender_pid in self.disconnected_peers and opcode != MSG_DISCONNECT:
+            return   # RFC 11.3: a peer marked DISCONNECTED is excluded from the session
+        if opcode in LOBBY_OPCODES:
+            self._handle_lobby_packet(opcode, payload, addr)
+            return
+        if not self.spectator and (not self.lobby_closed or sender_pid == 0xFFFF or sender_pid not in self.manifest):
+            return
+        if opcode == MSG_SPECTATOR_SYNC and self.spectator:
+            self.seating_order = payload.get("seating_order", [])
+            self.manifest_names = {int(k): v for k, v in payload.get("manifest_names", {}).items()}
+            self.all_wonders = {int(k): v for k, v in payload.get("all_wonders", {}).items()}
+            self.public_tableaus = {int(k): v for k, v in payload.get("public_tableaus", {}).items()}
+            self.current_age = payload.get("age", 1)
+            self.current_turn = payload.get("turn", 1)
+            self.lobby_closed = True
+            self.state = "DEALT"
+            print(f"\n[SPECTATOR] Synchronized with live game! (Age {self.current_age}, Turn {self.current_turn})")
+            self.print_spectator_dashboard()
+        elif opcode == MSG_HELLO and not self.spectator:
+            self.send_reliable(sender_pid, MSG_HELLO_ACK, {})
+        elif opcode == MSG_HELLO_ACK and not self.spectator:
+            with self._turn_lock:
+                self.hello_acks_received.add(sender_pid)
+            if sender_pid in self.manifest:
+                self.send_unreliable(self.manifest[sender_pid], MSG_PING, {"sent_at_ms": int(time.time() * 1000)})
+            self._check_hello_barrier()
+        elif opcode == MSG_PING and not self.spectator:
+            self.send_unreliable(addr, MSG_PONG, {"echo_sent_at_ms": payload.get("sent_at_ms", 0)})
+        elif opcode == MSG_PONG:
+            self.last_pong[sender_pid] = time.time()
+            rtt = max(0.0, (time.time() * 1000) - payload.get("echo_sent_at_ms", time.time() * 1000))
+            self.channel_rtt[sender_pid] = rtt / 1000.0
+            self.channel_rto_base[sender_pid] = max(RTO_INIT, min(RTO_MAX, (rtt / 1000.0) * 2.5))
+            self.channel_rto[sender_pid] = self.channel_rto_base[sender_pid]
+        elif opcode == MSG_SEED_COMMIT:
+            if not self.spectator and self.state not in ("DISCOVERING", "SEEDING"):
+                self.broadcast_error("OUT_OF_PHASE", f"SEED_COMMIT in state {self.state}", sender_pid)
+                return
+            self._handle_seed_commit(sender_pid, payload)
+        elif opcode == MSG_SEED_REVEAL:
+            if not self.spectator and self.state not in ("DISCOVERING", "SEEDING"):
+                self.broadcast_error("OUT_OF_PHASE", f"SEED_REVEAL in state {self.state}", sender_pid)
+                return
+            self._handle_seed_reveal(sender_pid, payload)
+        elif opcode == MSG_RING_CONFIRM:
+            self._handle_ring_confirm(sender_pid, payload)
+        elif opcode == MSG_CARD_COMMIT:
+            self._handle_card_commit(sender_pid, payload)
+        elif opcode == MSG_CARD_REVEAL:
+            self._handle_card_reveal(sender_pid, payload)
+        elif opcode == MSG_ACTION_ANNOUNCE:
+            self._handle_action_announce(sender_pid, payload)
+        elif opcode == MSG_HAND_PASS:
+            self._handle_hand_pass(sender_pid, payload)
+        elif opcode == MSG_RESOURCE_QUERY and not self.spectator:
+            self._handle_resource_query(sender_pid, payload)
+        elif opcode == MSG_RESOURCE_OFFER and not self.spectator:
+            self._handle_resource_offer(sender_pid, payload)
+        elif opcode == MSG_RESOURCE_BUY and not self.spectator:
+            self._handle_resource_buy(sender_pid, payload)
+        elif opcode == MSG_AGE_END:
+            self._handle_age_end(sender_pid, payload)
+        elif opcode == MSG_SCORE_REPORT:
+            self._handle_score_report(sender_pid, payload)
+        elif opcode == MSG_GAME_END:
+            print("\n[+] Consensus reached: GAME_END broadcast confirmed.")
+        elif opcode == MSG_DIRECT_MESSAGE and not self.spectator:
+            text = payload.get("text")
+            if not isinstance(text, str) or len(text.encode("utf-8")) > 1000:
+                self.broadcast_error("MALFORMED_MESSAGE", f"Invalid DIRECT_MESSAGE from peer {sender_pid}", sender_pid)
+                return
+            print(f"\n[DM from {self._pname(sender_pid)} (Peer {sender_pid})]: {text}")
+        elif opcode == MSG_GROUP_MESSAGE and not self.spectator:
+            text = payload.get("text")
+            if not isinstance(text, str) or len(text.encode("utf-8")) > 1000:
+                self.broadcast_error("MALFORMED_MESSAGE", f"Invalid GROUP_MESSAGE from peer {sender_pid}", sender_pid)
+                return
+            print(f"\n[GROUP CHAT from {self._pname(sender_pid)} (Peer {sender_pid})]: {text}")
+        elif opcode == MSG_DISCONNECT:
+            self._handle_disconnect(sender_pid, payload)
+        elif opcode == MSG_ERROR:
+            print(f"\n[!] ERROR BROADCAST: {payload.get('code')} -> {payload.get('detail')}")
+            self._handle_error(sender_pid, payload)
+
     def _game_listener(self):
         while self.running:
             try:
                 data, addr = self.game_sock.recvfrom(65535)
-                opcode, flags, sender_pid, sess_id, plen, seq, ack, payload = self.unpack_packet(data)
+                try:
+                    opcode, flags, sender_pid, sess_id, plen, seq, ack, payload = self.unpack_packet(data)
+                except Exception as e:
+                    offender = next((pid for pid, maddr in self.manifest.items() if maddr == addr), None)
+                    if offender is not None and self.lobby_closed and not self.spectator:
+                        self.broadcast_error("MALFORMED_MESSAGE", f"Malformed datagram from peer {offender}: {e}", offender)
+                    continue
+                if sess_id != self.session_id:
+                    continue
                 self.log("RECV", addr, opcode, seq, ack, flags, payload)
                 if sender_pid in self.manifest:
                     self.last_heard[sender_pid] = time.time()
 
-                if flags & FLAG_ACK and ack > 0:
+                # RFC 5 & 6.2: Cumulative ACK handling + sliding window flush
+                if (flags & FLAG_ACK) and ack > 0 and sender_pid in self.manifest:
+                    to_emit = []
                     with self.state_lock:
-                        if (sender_pid, ack) in self.unacked_packets:
-                            del self.unacked_packets[(sender_pid, ack)]
+                        acked = [k for k in self.unacked_packets if k[0] == sender_pid and k[1] <= ack]
+                        for k in acked:
+                            del self.unacked_packets[k]
+                        if acked:
                             self.channel_rto[sender_pid] = self.channel_rto_base.get(sender_pid, RTO_INIT)
+                            to_emit = self._flush_channel_queue_locked(sender_pid)
+                    for raw, t_addr, op, cseq, cack, cflags, cpl in to_emit:
+                        self._raw_send(raw, t_addr)
+                        self.log("SENT", t_addr, op, cseq, cack, cflags, cpl)
 
+                if opcode == MSG_ACK:
+                    continue
+
+                # RFC 6.1 & 6.4: In-order buffering, deduplication, and T_ACK_DELAY delayed bare ACK
                 if opcode not in UNRELIABLE_MESSAGES and seq > 0 and not self.spectator:
+                    if sender_pid not in self.manifest:
+                        continue
+                    to_deliver, re_ack = [], None
                     with self.state_lock:
-                        self.channel_highest_ack[sender_pid] = max(
-                            self.channel_highest_ack.get(sender_pid, 0), seq
-                        )
-                        if seq in self.delivered_seqs.setdefault(sender_pid, set()):
-                            self.send_bare_ack(sender_pid, seq)
-                            continue
-                        self.delivered_seqs[sender_pid].add(seq)
-                    self.send_bare_ack(sender_pid, seq)
+                        next_exp = self.channel_next_expected_seq.get(sender_pid, 1)
+                        rx_buf = self.channel_rx_buffer.setdefault(sender_pid, {})
+                        if seq < next_exp or seq in rx_buf:
+                            re_ack = self.channel_highest_ack.get(sender_pid, 0)
+                        else:
+                            rx_buf[seq] = (opcode, sender_pid, addr, payload)
+                            while next_exp in rx_buf:
+                                to_deliver.append(rx_buf.pop(next_exp))
+                                next_exp += 1
+                            self.channel_next_expected_seq[sender_pid] = next_exp
+                            self.channel_highest_ack[sender_pid] = next_exp - 1
+                            if next_exp - 1 > 0:
+                                self.pending_ack_deadline.setdefault(sender_pid, time.time() + T_ACK_DELAY)
+                    if re_ack is not None and re_ack > 0:
+                        self.send_bare_ack(sender_pid, re_ack)
+                        continue
+                    for d_op, d_pid, d_addr, d_pl in to_deliver:
+                        self._dispatch_message(d_op, d_pid, d_addr, d_pl)
+                    continue
 
-                if sender_pid in self.disconnected_peers and opcode != MSG_DISCONNECT:
-                    continue   # RFC 11.3: a peer marked DISCONNECTED is excluded from the session
-                if opcode in (MSG_LOBBY_PRESENCE, MSG_LOBBY_LEAVE, MSG_LOBBY_START_VOTE, MSG_LOBBY_START_ACK):
-                    self._handle_lobby_packet(opcode, payload, addr)
-                elif opcode == MSG_SPECTATOR_SYNC and self.spectator:
-                    self.seating_order = payload.get("seating_order", [])
-                    self.manifest_names = {int(k): v for k, v in payload.get("manifest_names", {}).items()}
-                    self.all_wonders = {int(k): v for k, v in payload.get("all_wonders", {}).items()}
-                    self.public_tableaus = {int(k): v for k, v in payload.get("public_tableaus", {}).items()}
-                    self.current_age = payload.get("age", 1)
-                    self.current_turn = payload.get("turn", 1)
-                    self.lobby_closed = True
-                    print(f"\n[SPECTATOR] Synchronized with live game! (Age {self.current_age}, Turn {self.current_turn})")
-                    self.print_spectator_dashboard()
-                elif opcode == MSG_HELLO and not self.spectator:
-                    self.send_reliable(sender_pid, MSG_HELLO_ACK, {})
-                elif opcode == MSG_HELLO_ACK and not self.spectator:
-                    self.hello_acks_received.add(sender_pid)
-                    if sender_pid in self.manifest:
-                        self.send_unreliable(self.manifest[sender_pid], MSG_PING, {"sent_at_ms": int(time.time() * 1000)})
-                elif opcode == MSG_PING and not self.spectator:
-                    self.send_unreliable(addr, MSG_PONG, {"echo_sent_at_ms": payload.get("sent_at_ms", 0)})
-                elif opcode == MSG_PONG:
-                    self.last_pong[sender_pid] = time.time()
-                    rtt = (time.time() * 1000) - payload.get("echo_sent_at_ms", time.time() * 1000)
-                    self.channel_rtt[sender_pid] = rtt / 1000.0
-                    self.channel_rto_base[sender_pid] = max(0.200, min(RTO_MAX, (rtt / 1000.0) * 2.5))
-                    self.channel_rto[sender_pid] = self.channel_rto_base[sender_pid]
-                elif opcode == MSG_SEED_COMMIT:
-                    self._handle_seed_commit(sender_pid, payload)
-                elif opcode == MSG_SEED_REVEAL:
-                    self._handle_seed_reveal(sender_pid, payload)
-                elif opcode == MSG_RING_CONFIRM:
-                    self._handle_ring_confirm(sender_pid, payload)
-                elif opcode == MSG_CARD_COMMIT:
-                    self._handle_card_commit(sender_pid, payload)
-                elif opcode == MSG_CARD_REVEAL:
-                    self._handle_card_reveal(sender_pid, payload)
-                elif opcode == MSG_ACTION_ANNOUNCE:
-                    self._handle_action_announce(sender_pid, payload)
-                elif opcode == MSG_HAND_PASS:
-                    self._handle_hand_pass(sender_pid, payload)
-                elif opcode == MSG_RESOURCE_QUERY and not self.spectator:
-                    self._handle_resource_query(sender_pid, payload)
-                elif opcode == MSG_RESOURCE_OFFER and not self.spectator:
-                    self._handle_resource_offer(sender_pid, payload)
-                elif opcode == MSG_RESOURCE_BUY and not self.spectator:
-                    self._handle_resource_buy(sender_pid, payload)
-                elif opcode == MSG_AGE_END:
-                    self._handle_age_end(sender_pid, payload)
-                elif opcode == MSG_SCORE_REPORT:
-                    self._handle_score_report(sender_pid, payload)
-                elif opcode == MSG_GAME_END:
-                    print("\n[+] Consensus reached: GAME_END broadcast confirmed.")
-                elif opcode == MSG_DIRECT_MESSAGE and not self.spectator:
-                    print(f"\n[DM from Peer {sender_pid}]: {payload.get('text')}")
-                elif opcode == MSG_GROUP_MESSAGE and not self.spectator:
-                    print(f"\n[GROUP CHAT]: {payload.get('text')}")
-                elif opcode == MSG_DISCONNECT:
-                    self._handle_disconnect(sender_pid, payload)
-                elif opcode == MSG_ERROR:
-                    print(f"\n[!] ERROR BROADCAST: {payload.get('code')} -> {payload.get('detail')}")
-                    self._handle_error(sender_pid, payload)
-
+                self._dispatch_message(opcode, sender_pid, addr, payload)
             except ConnectionResetError:
                 continue
+            except OSError:
+                break
             except Exception as e:
                 print(f"[!] _game_listener error: {type(e).__name__}: {e}")
 
@@ -1742,9 +2225,15 @@ def main():
             elif cmd == "trade" and not node.spectator and len(parts) > 2:
                 node.trade_resource(parts[1], parts[2])
             elif cmd == "dm" and not node.spectator and len(parts) > 2:
-                node.send_reliable(int(parts[1]), MSG_DIRECT_MESSAGE, {"text": clip_text(parts[2])})
+                if not node.lobby_closed or node.manifest_peer_id == 0xFFFF:
+                    print("[!] Chat is only available after the session starts (RFC 7.12).")
+                else:
+                    node.send_reliable(int(parts[1]), MSG_DIRECT_MESSAGE, {"text": clip_text(parts[2])})
             elif cmd == "msg" and not node.spectator and len(parts) > 1:
-                node.broadcast_mesh(MSG_GROUP_MESSAGE, {"text": clip_text(line.split(" ", 1)[1])})
+                if not node.lobby_closed or node.manifest_peer_id == 0xFFFF:
+                    print("[!] Chat is only available after the session starts (RFC 7.12).")
+                else:
+                    node.broadcast_mesh(MSG_GROUP_MESSAGE, {"text": clip_text(line.split(" ", 1)[1])})
             elif cmd == "ping" and len(parts) > 1:
                 target_pid = int(parts[1])
                 if target_pid in node.manifest:
