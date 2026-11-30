@@ -155,6 +155,10 @@ class Peer7WDNode:
         self.my_commitment = sha256_hex(self.my_nonce)
         self.collected_commits: Dict[int, str] = {}
         self.collected_reveals: Dict[int, bytes] = {}
+        self.ring_confirms: Dict[int, dict] = {}
+        self.pending_ring_confirms: Dict[int, dict] = {}
+        self.ring_confirmed = False
+        self.ring_confirm_start: Optional[float] = None
         self.shared_seed: Optional[bytes] = None
         self.seating_order: List[int] = []
         self.my_seat = 0
@@ -460,6 +464,7 @@ class Peer7WDNode:
                     del self.unacked_packets[key]
             self.pending_offers.pop(pid, None)
             self.pending_seed_reveals.pop(pid, None)
+            self.pending_ring_confirms.pop(pid, None)
             self.pending_card_reveals.pop(pid, None)
             print(f"\n[!] PEER DISCONNECTED: {self._pname(pid)} (peer {pid}) | reason: {reason}")
             if len(self._live_pids()) < MIN_PLAYERS:
@@ -480,7 +485,8 @@ class Peer7WDNode:
 
     def _recheck_everything(self):
         """A disconnect removes whatever was blocking every barrier, so re-evaluate all of them."""
-        for fn in (self._check_seed_commit_barrier, self._check_seed_reveal_barrier,
+        for fn in (self._check_hello_barrier, self._check_seed_commit_barrier,
+                   self._check_seed_reveal_barrier, self._check_ring_confirm_barrier,
                    self._check_card_commit_barrier, self._check_card_reveal_barrier,
                    self._check_action_announce_barrier, self._check_age_end_barrier,
                    self._check_score_barrier):
@@ -504,17 +510,18 @@ class Peer7WDNode:
             return
         now = time.time()
         with self._turn_lock:
-            # 7.5 / 11.1: a participant never heard from within T_JOIN_TIMEOUT is dropped before seeding
-            # (independently observable, so no corroboration); below min_players the session aborts.
-            if self.join_deadline is not None and now >= self.join_deadline:
+            # 7.5 / 11.1: a participant that never returned HELLO_ACK within T_JOIN_TIMEOUT is dropped before seeding
+            if self.state == "DISCOVERING" and self.join_deadline is not None and now >= self.join_deadline:
                 self.join_deadline = None
                 if self.shared_seed is None:
                     for p in sorted(self.manifest):
-                        if p != self.manifest_peer_id and p not in self.last_heard:
-                            print(f"[!] T_JOIN_TIMEOUT: never heard from {self._pname(p)} (peer {p})")
+                        if p != self.manifest_peer_id and p not in self.hello_acks_received:
+                            print(f"[!] T_JOIN_TIMEOUT: no HELLO_ACK from {self._pname(p)} (peer {p})")
                             self._mark_disconnected(p, "TIMEOUT")
                             if self.aborted:
                                 return
+                    if not self.aborted and self.state == "DISCOVERING":
+                        self.start_seed_ceremony()
 
             # 7.6: SEED_COMMIT / SEED_REVEAL barriers - once per session, so a SINGLE miss disconnects.
             if (self.shared_seed is None and self.seed_phase_start is not None
@@ -527,6 +534,18 @@ class Peer7WDNode:
                     self._mark_disconnected(p, "TIMEOUT")
                     if self.aborted:
                         return
+
+            # 7.6: RING_CONFIRM barrier timeout
+            if (self.shared_seed is not None and not self.ring_confirmed
+                    and self.ring_confirm_start is not None
+                    and now - self.ring_confirm_start >= T_SEED_TIMEOUT):
+                self.ring_confirm_start = now
+                for p in [p for p in self._live_ring() if p not in self.ring_confirms]:
+                    print(f"[!] T_SEED_TIMEOUT: no RING_CONFIRM from {self._pname(p)} (peer {p})")
+                    self._mark_disconnected(p, "TIMEOUT")
+                    if self.aborted:
+                        return
+                self._check_ring_confirm_barrier()
 
             # 7.8: CARD_COMMIT barrier - proceed without the silent peer this turn; TWO consecutive misses disconnect.
             if (self.turn_phase_start is not None and self.shared_seed is not None
@@ -679,12 +698,13 @@ class Peer7WDNode:
         reason = payload.get("reason", "USER_QUIT")
         if sender_pid not in self.manifest:
             return
-        if self.spectator:
-            if sender_pid not in self.disconnected_peers:
-                self.disconnected_peers.add(sender_pid)
-                print(f"[SPECTATOR] {self._pname(sender_pid)} DISCONNECTED ({reason})")
-            return
         target = self._target_from_payload(payload)
+        if self.spectator:
+            who = target if target is not None else sender_pid
+            if who not in self.disconnected_peers:
+                self.disconnected_peers.add(who)
+                print(f"[SPECTATOR] {self._pname(who)} DISCONNECTED ({reason})")
+            return
         if target is None or target == sender_pid:
             # The sender announces its OWN departure (USER_QUIT / QUORUM_LOST): no consensus needed.
             print(f"\n[!] DISCONNECT received from {self._pname(sender_pid)} (peer {sender_pid}), reason={reason}")
@@ -1017,10 +1037,12 @@ class Peer7WDNode:
             except Exception:
                 pass
 
+    @_turn_locked
     def _finalize_lobby_and_start(self, participants: List[str]):
         if self.lobby_closed:
             return
         self.lobby_closed = True
+        self.state = "DISCOVERING"
         self._close_lobby_socket()
 
         for rank, lpid in enumerate(participants, start=1):
@@ -1053,19 +1075,34 @@ class Peer7WDNode:
         else:
             print("[SPECTATOR] Live monitoring active. Waiting for game to start...\n")
 
+    @_turn_locked
+    def _check_hello_barrier(self):
+        if not self.spectator and self.state == "DISCOVERING":
+            live = set(self._live_pids())
+            if live and live <= self.hello_acks_received:
+                self.join_deadline = None
+                self.start_seed_ceremony()
+
+    @_turn_locked
     def start_seed_ceremony(self):
-        if self.spectator:
+        if self.spectator or not self.lobby_closed:
             return
         if self.manifest_peer_id in self.collected_commits:
             return
+        self.state = "SEEDING"
         print("\n[*] Randomness Ceremony initiated...")
         self.collected_commits[self.manifest_peer_id] = self.my_commitment
         self.seed_phase_start = time.time()
         self.broadcast_mesh(MSG_SEED_COMMIT, {"commitment": self.my_commitment})
         self._check_seed_commit_barrier()
 
+    @_turn_locked
     def _handle_seed_commit(self, sender_pid: int, payload: dict):
-        self.collected_commits[sender_pid] = payload["commitment"]
+        commit = payload.get("commitment")
+        if not isinstance(commit, str) or len(commit) != 64:
+            self.broadcast_error("MALFORMED_MESSAGE", f"Malformed SEED_COMMIT from peer {sender_pid}", sender_pid)
+            return
+        self.collected_commits[sender_pid] = commit
         if sender_pid in self.pending_seed_reveals:      # its reveal overtook it: verify now
             self._handle_seed_reveal(sender_pid, {"nonce": self.pending_seed_reveals.pop(sender_pid).hex()})
         if not self.spectator and self.manifest_peer_id not in self.collected_commits:
@@ -1081,8 +1118,16 @@ class Peer7WDNode:
                 self.broadcast_mesh(MSG_SEED_REVEAL, {"nonce": self.my_nonce.hex()})
                 self._check_seed_reveal_barrier()
 
+    @_turn_locked
     def _handle_seed_reveal(self, sender_pid: int, payload: dict):
-        nonce_bytes = bytes.fromhex(payload["nonce"])
+        try:
+            nonce_hex = payload["nonce"]
+            if not isinstance(nonce_hex, str) or len(nonce_hex) != 64:
+                raise ValueError("bad length")
+            nonce_bytes = bytes.fromhex(nonce_hex)
+        except Exception:
+            self.broadcast_error("MALFORMED_MESSAGE", f"Malformed SEED_REVEAL from peer {sender_pid}", sender_pid)
+            return
         expected_commit = self.collected_commits.get(sender_pid)
         if not expected_commit:
             # The SEED_COMMIT was lost/reordered and has not arrived yet: hold the reveal and verify it later
@@ -1125,15 +1170,20 @@ class Peer7WDNode:
                 self.my_seat = self.seating_order.index(self.manifest_peer_id)
                 self.my_wonder_board = self.all_wonders[self.manifest_peer_id]
                 self.resources[self.my_wonder_board["starting_resource"]] += 1
-                self.broadcast_mesh(MSG_RING_CONFIRM, {
+                my_confirm = {
                     "seat": self.my_seat,
-                    "seating_order": self.seating_order,
                     "wonder_board": self.my_wonder_board["board"],
                     "wonder_side": self.my_wonder_board["side"],
-                    "guilds": self.selected_guilds
-                })
-                self._deal_age(1)
+                }
+                self.ring_confirms[self.manifest_peer_id] = my_confirm
+                self.ring_confirm_start = time.time()
+                self.broadcast_mesh(MSG_RING_CONFIRM, my_confirm)
+                for spid, pl in list(self.pending_ring_confirms.items()):
+                    self.pending_ring_confirms.pop(spid, None)
+                    self._handle_ring_confirm(spid, pl)
+                self._check_ring_confirm_barrier()
             else:
+                self.state = "DEALT"
                 print("\n[SPECTATOR] Randomness Ceremony complete! Ring and Wonder boards derived:")
                 for s_idx, pid in enumerate(self.seating_order):
                     pname = self.manifest_names.get(pid, f"Player {pid}")
@@ -1141,8 +1191,10 @@ class Peer7WDNode:
                     print(f"  Seat {s_idx}: {pname:<10} | Wonder: {wb['board']} (Side {wb['side']}) | Starts with {wb['starting_resource']}")
                 print("\n[SPECTATOR] Age 1 has begun! Live monitoring card drafts...\n")
 
+    @_turn_locked
     def _handle_ring_confirm(self, sender_pid: int, payload: dict):
         if self.shared_seed is None:
+            self.pending_ring_confirms[sender_pid] = payload
             return
         expected_seat = self.seating_order.index(sender_pid) if sender_pid in self.seating_order else -1
         expected_wb = self.all_wonders.get(sender_pid, {})
@@ -1152,8 +1204,21 @@ class Peer7WDNode:
                 payload.get("seating_order", self.seating_order) != self.seating_order or
                 payload.get("guilds", self.selected_guilds) != self.selected_guilds):
             self.broadcast_error("RING_MISMATCH", f"RING_CONFIRM mismatch from peer {sender_pid}", sender_pid)
+            return
+        self.ring_confirms[sender_pid] = payload
+        self._check_ring_confirm_barrier()
+
+    @_turn_locked
+    def _check_ring_confirm_barrier(self):
+        if not self.spectator and not self.ring_confirmed and self.shared_seed is not None:
+            live = set(self._live_ring())
+            if live and live <= set(self.ring_confirms):
+                self.ring_confirmed = True
+                self.ring_confirm_start = None
+                self._deal_age(1)
 
     def _deal_age(self, age: int):
+        self.state = "DEALT"
         self.current_age = age
         self.current_turn = 1
         self.revealed_this_turn = False
@@ -1717,6 +1782,7 @@ class Peer7WDNode:
                 self.hello_acks_received.add(sender_pid)
             if sender_pid in self.manifest:
                 self.send_unreliable(self.manifest[sender_pid], MSG_PING, {"sent_at_ms": int(time.time() * 1000)})
+            self._check_hello_barrier()
         elif opcode == MSG_PING and not self.spectator:
             self.send_unreliable(addr, MSG_PONG, {"echo_sent_at_ms": payload.get("sent_at_ms", 0)})
         elif opcode == MSG_PONG:
@@ -1726,8 +1792,14 @@ class Peer7WDNode:
             self.channel_rto_base[sender_pid] = max(RTO_INIT, min(RTO_MAX, (rtt / 1000.0) * 2.5))
             self.channel_rto[sender_pid] = self.channel_rto_base[sender_pid]
         elif opcode == MSG_SEED_COMMIT:
+            if not self.spectator and self.state not in ("DISCOVERING", "SEEDING"):
+                self.broadcast_error("OUT_OF_PHASE", f"SEED_COMMIT in state {self.state}", sender_pid)
+                return
             self._handle_seed_commit(sender_pid, payload)
         elif opcode == MSG_SEED_REVEAL:
+            if not self.spectator and self.state not in ("DISCOVERING", "SEEDING"):
+                self.broadcast_error("OUT_OF_PHASE", f"SEED_REVEAL in state {self.state}", sender_pid)
+                return
             self._handle_seed_reveal(sender_pid, payload)
         elif opcode == MSG_RING_CONFIRM:
             self._handle_ring_confirm(sender_pid, payload)
