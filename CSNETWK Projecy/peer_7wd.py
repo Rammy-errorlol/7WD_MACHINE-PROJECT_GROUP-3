@@ -10,8 +10,13 @@ from typing import Dict, Tuple, List, Optional, Any, Set
 
 from card_engine import (
     CardDatabaseEngine,
+    buyer_trade_price,
+    can_satisfy_own_resources,
     compute_all_scores,
+    compute_cheapest_trade_plan,
+    extract_production,
     parse_card_cost,
+    sellable_quantity,
     verify_chaining,
     sha256_hex,
     sha256_hash,
@@ -190,8 +195,10 @@ class Peer7WDNode:
         self.game_end_broadcasted = False
 
         self.resources_bought_this_turn: List[Dict[str, Any]] = []
-        self.pending_offers: Dict[int, Dict[str, int]] = {}
+        self.pending_offers: Dict[int, Dict[str, Tuple[int, int]]] = {}
+        self.last_offers_made: Dict[Tuple[int, str], Tuple[int, int]] = {}
         self.offer_event = threading.Event()
+        self.resolving_turn = False
         self.pending_seed_reveals: Dict[int, bytes] = {}
         self.my_pass_sent = False                      # my outbound HAND_PASS for this turn has been sent
         self.inbound_hands: List[dict] = []            # neighbour HAND_PASSes, held until my own turn is finished
@@ -200,6 +207,7 @@ class Peer7WDNode:
         self.chosen_card: Optional[Dict[str, Any]] = None
         self.chosen_action: str = "BUILD"
         self.chosen_nonce: bytes = b""
+        self.chosen_uses_olympia_free = False
         self.revealed_this_turn = False
         self.announced_this_turn = False
 
@@ -426,6 +434,12 @@ class Peer7WDNode:
         if self.manifest_peer_id not in ring or len(ring) < 2:
             return self.manifest_peer_id
         return ring[(ring.index(self.manifest_peer_id) + offset) % len(ring)]
+
+    def _neighbor_of(self, pid: int, offset: int) -> Optional[int]:
+        ring = self._live_ring()
+        if pid not in ring or len(ring) < 2:
+            return None
+        return ring[(ring.index(pid) + offset) % len(ring)]
 
     def _expected_peers(self) -> Set[int]:
         return set(self._live_ring()) - self.turn_absent
@@ -747,13 +761,11 @@ class Peer7WDNode:
         for _attempt in range(2):
             for p in pids:
                 if not replied(p):
-                    self.send_reliable(p, MSG_RESOURCE_QUERY, {
-                        "age": self.current_age, "turn": self.current_turn, "resource": res, "quantity": qty
-                    })
+                    self.send_reliable(p, MSG_RESOURCE_QUERY, {"resource": res, "qty": qty})
             deadline = time.time() + T_RESOURCE_TIMEOUT
             while time.time() < deadline and not all(replied(p) for p in pids):
                 self.offer_event.clear()
-                self.offer_event.wait(timeout=0.1)
+                self.offer_event.wait(timeout=0.05)
             if all(replied(p) for p in pids):
                 break
         return [p for p in pids if not replied(p)]
@@ -1163,7 +1175,8 @@ class Peer7WDNode:
                     "wonder_stages_built": 0,
                     "military_tokens": [],
                     "science_symbols": [],
-                    "wonder_board": self.all_wonders[pid]
+                    "wonder_board": self.all_wonders[pid],
+                    "olympia_free_age": 0,
                 }
 
             if not self.spectator:
@@ -1233,14 +1246,40 @@ class Peer7WDNode:
         print(f"=======================================================")
         self._display_hand()
 
+    def _sync_own_from_public(self):
+        tab = self.public_tableaus.get(self.manifest_peer_id)
+        if not tab:
+            return
+        self.coins = int(tab["coins"])
+        self.built_cards = list(tab["built_cards"])
+        self.wonder_stages_built = int(tab["wonder_stages_built"])
+        self.military_tokens = list(tab["military_tokens"])
+        self.science_symbols = list(tab["science_symbols"])
+        fixed, _, _ = extract_production(tab)
+        self.resources = dict(fixed)
+
     def _display_hand(self):
+        self._sync_own_from_public()
         print(f"\n--- Age {self.current_age} | Turn {self.current_turn} / 6 (Seat {self.my_seat}: {self.display_name}) ---")
-        res_str = ", ".join(f"{k}:{v}" for k, v in self.resources.items() if v > 0)
-        print(f"Coins: {self.coins} | Shields: {self.military_shields} | Production: [{res_str}]")
+        fixed, c_sell, c_priv = extract_production(self.public_tableaus.get(self.manifest_peer_id, {}))
+        parts = [f"{k}:{v}" for k, v in fixed.items() if v > 0] + ["/".join(o) for o in (c_sell + c_priv)]
+        print(f"Coins: {self.coins} | Shields: {self.military_shields} | Production: [{', '.join(parts)}]")
         print(f"Cards in Hand ({len(self.current_hand)}):")
         for idx, card in enumerate(self.current_hand):
             print(f"  {idx}: {card['name']:<20} | Color: {card['color']:<6} | Cost: {card['cost']:<14} | Chain: {card['chain_from']}")
         print("To act: type 'pick <index> [BUILD / DISCARD / WONDER]'")
+
+    def _can_use_olympia_a2_free(self, tab: Dict[str, Any], age: int) -> bool:
+        wb = tab.get("wonder_board") or {}
+        return (wb.get("board") == "Olympia" and wb.get("side") == "A"
+                and int(tab.get("wonder_stages_built", 0)) >= 2
+                and int(tab.get("olympia_free_age", 0)) != age)
+
+    def _neighbor_tabs(self, pid: int):
+        l_pid, r_pid = self._neighbor_of(pid, -1), self._neighbor_of(pid, +1)
+        l_tab = self.public_tableaus.get(l_pid) if l_pid is not None and l_pid != pid else None
+        r_tab = self.public_tableaus.get(r_pid) if r_pid is not None and r_pid != pid else None
+        return l_pid, r_pid, l_tab, r_tab
 
     def trade_resource(self, direction: str, resource: str):
         if self.spectator or not self.seating_order:
@@ -1248,60 +1287,64 @@ class Peer7WDNode:
         offset = -1 if direction.lower() == "left" else 1
         target_pid = self._neighbor_pid(offset)
         res_key = resource.upper()
-        self.send_reliable(target_pid, MSG_RESOURCE_QUERY, {
-            "age": self.current_age,
-            "turn": self.current_turn,
-            "resource": res_key,
-            "quantity": 1
-        })
+        if res_key not in RESOURCE_KEYS:
+            print(f"[!] Unknown resource '{res_key}'.")
+            return
+        self.send_reliable(target_pid, MSG_RESOURCE_QUERY, {"resource": res_key, "qty": 1})
 
+    @_turn_locked
     def _handle_resource_query(self, sender_pid: int, payload: dict):
-        res_key = payload.get("resource", "").upper()
-        qty = int(payload.get("quantity", 1))
-        avail = min(qty, self.resources.get(res_key, 0))
+        res_key = str(payload.get("resource", "")).upper()
+        qty = payload.get("qty")
+        if res_key not in RESOURCE_KEYS or not isinstance(qty, int) or qty <= 0:
+            self.broadcast_error("MALFORMED_MESSAGE", f"Invalid RESOURCE_QUERY from peer {sender_pid}", sender_pid)
+            return
+        own_tab = self.public_tableaus.get(self.manifest_peer_id, {})
+        buyer_tab = self.public_tableaus.get(sender_pid, {})
+        avail = sellable_quantity(own_tab, res_key)
+        side = "left" if self._neighbor_of(sender_pid, -1) == self.manifest_peer_id else "right"
+        price = buyer_trade_price(buyer_tab, res_key, side)
+        self.last_offers_made[(sender_pid, res_key)] = (avail, price)
         self.send_reliable(sender_pid, MSG_RESOURCE_OFFER, {
-            "age": self.current_age,
-            "turn": self.current_turn,
-            "resource": res_key,
-            "available": avail
+            "resource": res_key, "qty_available": avail, "price_per_unit": price
         })
 
     def _handle_resource_offer(self, sender_pid: int, payload: dict):
-        res_key = payload.get("resource", "").upper()
-        avail = int(payload.get("available", 0))
-        self.pending_offers.setdefault(sender_pid, {})[res_key] = avail
+        res_key = str(payload.get("resource", "")).upper()
+        avail = payload.get("qty_available")
+        price = payload.get("price_per_unit")
+        if res_key not in RESOURCE_KEYS or not isinstance(avail, int) or avail < 0 or price not in (1, 2):
+            self.broadcast_error("MALFORMED_MESSAGE", f"Invalid RESOURCE_OFFER from peer {sender_pid}", sender_pid)
+            return
+        self.pending_offers.setdefault(sender_pid, {})[res_key] = (avail, price)
         self.offer_event.set()
+        if not self.resolving_turn:
+            print(f"[*] RESOURCE_OFFER from {self._pname(sender_pid)}: {avail} {res_key} @ {price} coin(s)")
 
-        if not self.revealed_this_turn and avail > 0:
-            left_pid = self._neighbor_pid(-1)
-            is_mfg = res_key in ("GLASS", "PAPYRUS", "TEXTILE")
-            unit_price = self.trade_discounts["mfg"] if is_mfg else (
-                self.trade_discounts["raw_left"] if sender_pid == left_pid else self.trade_discounts["raw_right"]
-            )
-            if self.coins >= unit_price:
-                self.coins -= unit_price
-                self.resources_bought_this_turn.append({
-                    "peer_id": sender_pid, "resource": res_key, "quantity": 1, "coins_paid": unit_price
-                })
-                self.send_reliable(sender_pid, MSG_RESOURCE_BUY, {
-                    "age": self.current_age,
-                    "turn": self.current_turn,
-                    "resource": res_key,
-                    "quantity": 1,
-                    "coins_paid": unit_price
-                })
-
+    @_turn_locked
     def _handle_resource_buy(self, sender_pid: int, payload: dict):
-        paid = int(payload.get("coins_paid", 0))
-        self.coins += paid
-        if self.manifest_peer_id in self.public_tableaus:
-            self.public_tableaus[self.manifest_peer_id]["coins"] = self.coins
-        if sender_pid in self.public_tableaus:
-            self.public_tableaus[sender_pid]["coins"] = self.public_tableaus[sender_pid].get("coins", 3) - paid
+        res_key = str(payload.get("resource", "")).upper()
+        qty = payload.get("qty")
+        coins = payload.get("coins")
+        if res_key not in RESOURCE_KEYS or not isinstance(qty, int) or qty <= 0 or not isinstance(coins, int) or coins < 0:
+            self.broadcast_error("MALFORMED_MESSAGE", f"Invalid RESOURCE_BUY from peer {sender_pid}", sender_pid)
+            return
+        last_offer = self.last_offers_made.get((sender_pid, res_key))
+        if last_offer is None or qty > last_offer[0] or coins != qty * last_offer[1]:
+            self.broadcast_error("MALFORMED_MESSAGE", f"Invalid RESOURCE_BUY vs offer from peer {sender_pid}", sender_pid)
+            return
+        print(f"[*] Sold {qty} {res_key} to {self._pname(sender_pid)} for {coins} coin(s).")
 
+    @_turn_locked
     def draft_action(self, card_idx: int, action: str = "BUILD"):
         if self.spectator:
             print("[SPECTATOR] Spectators cannot draft cards.")
+            return
+        if self.state != "DEALT":
+            print(f"[!] Cannot pick a card in state {self.state}.")
+            return
+        if self.chosen_card is not None:
+            print("[!] Already committed an action for this turn.")
             return
         if card_idx < 0 or card_idx >= len(self.current_hand):
             print("Invalid card selection.")
@@ -1315,9 +1358,41 @@ class Peer7WDNode:
             return
 
         card = self.current_hand[card_idx]
+        own_tab = self.public_tableaus[self.manifest_peer_id]
+        _, _, left_tab, right_tab = self._neighbor_tabs(self.manifest_peer_id)
+        uses_olympia_free = False
+
+        # RFC 7.9: verify affordability BEFORE CARD_COMMIT using Public Log + own coins
+        if act == "BUILD":
+            if any(c["card_id"] == card["card_id"] for c in own_tab["built_cards"]):
+                print(f"[!] Cannot BUILD '{card['name']}': duplicate structure already built.")
+                return
+            if not verify_chaining(card, own_tab["built_cards"]):
+                coins_req, res_req = parse_card_cost(card["cost"])
+                ok, tot_coins, _ = compute_cheapest_trade_plan(own_tab, left_tab, right_tab, coins_req, res_req, own_tab["coins"])
+                if not ok:
+                    if self._can_use_olympia_a2_free(own_tab, self.current_age):
+                        uses_olympia_free = True
+                        print(f"[*] Using Olympia A2 once-per-Age free build for '{card['name']}'.")
+                    else:
+                        print(f"[!] Cannot afford BUILD '{card['name']}' (Cost: {card['cost']}). Choose another card or DISCARD/WONDER.")
+                        return
+        elif act == "WONDER_STAGE":
+            stages = self.my_wonder_board.get("stages", [])
+            if own_tab["wonder_stages_built"] >= len(stages):
+                print("[!] All Wonder stages are already built.")
+                return
+            st = stages[own_tab["wonder_stages_built"]]
+            coins_req, res_req = parse_card_cost(st["cost"])
+            ok, _, _ = compute_cheapest_trade_plan(own_tab, left_tab, right_tab, coins_req, res_req, own_tab["coins"])
+            if not ok:
+                print(f"[!] Cannot afford Wonder Stage {st['stage']} (Cost: {st['cost']}).")
+                return
+
         self.chosen_card = card
         self.chosen_action = act
         self.chosen_nonce = os.urandom(32)
+        self.chosen_uses_olympia_free = uses_olympia_free
 
         token = card["card_id"].encode("utf-8") + self.chosen_action.encode("utf-8") + self.chosen_nonce
         commit_digest = sha256_hex(token)
@@ -1386,54 +1461,62 @@ class Peer7WDNode:
                 self.announced_this_turn = True
                 threading.Thread(target=self._execute_resolve_and_announce, daemon=True).start()
 
-    def _acquire_missing_resources(self, res_req: Dict[str, int], coins_req: int) -> bool:
-        bought_counts = {r: 0 for r in RESOURCE_KEYS}
-        for b in self.resources_bought_this_turn:
-            bought_counts[b["resource"]] = bought_counts.get(b["resource"], 0) + b["quantity"]
+    def _acquire_missing_resources(self, res_req: Dict[str, int], coins_req: int) -> Tuple[bool, bool, List[Dict[str, Any]]]:
+        """RFC 7.9 trading during RESOLVE. Returns (ok, had_timeout, resources_bought_rfc)."""
+        own_tab = self.public_tableaus[self.manifest_peer_id]
+        left_pid, right_pid, left_tab, right_tab = self._neighbor_tabs(self.manifest_peer_id)
+        ok, _, initial_plan = compute_cheapest_trade_plan(own_tab, left_tab, right_tab, coins_req, res_req, own_tab["coins"])
+        if not ok:
+            return False, False, []
+        if not initial_plan:
+            return True, False, []
 
-        deficit = {
-            r: max(0, amt - self.resources.get(r, 0) - bought_counts.get(r, 0))
-            for r, amt in res_req.items()
-        }
-        if sum(deficit.values()) == 0:
-            return self.coins >= coins_req
-
-        left_pid = self._neighbor_pid(-1)
-        right_pid = self._neighbor_pid(+1)
         self.pending_offers.clear()
+        silent_peers: Set[int] = set()
+        side_to_pid = {"left": left_pid, "right": right_pid}
 
-        for r, need in deficit.items():
-            if need > 0:
-                queried = [p for p in dict.fromkeys((left_pid, right_pid))
-                           if p != self.manifest_peer_id
-                           and p not in self.failed_channels and p not in self.disconnected_peers]
-                silent = self._query_neighbors(queried, r, need)
+        for r in {r for (_, r, _, _) in initial_plan}:
+            targets = [(side_to_pid[side], qty) for (side, rp, qty, _) in initial_plan
+                       if rp == r and side_to_pid[side] not in (None, self.manifest_peer_id)
+                       and side_to_pid[side] not in self.failed_channels
+                       and side_to_pid[side] not in self.disconnected_peers
+                       and side_to_pid[side] not in silent_peers]
+            if targets:
+                qpids = list(dict.fromkeys(p for p, _ in targets))
+                silent = self._query_neighbors(qpids, r, max(q for _, q in targets))
                 for sp in silent:
-                    # 7.9: private, directed timeout -> open an incident; NEVER disconnect unilaterally.
+                    silent_peers.add(sp)
                     self._open_incident(sp, f"no RESOURCE_OFFER for {r} within T_RESOURCE_TIMEOUT (after one re-send)")
 
-                is_mfg = r in ("GLASS", "PAPYRUS", "TEXTILE")
-                neighbors = sorted(
-                    [(left_pid, self.trade_discounts["mfg"] if is_mfg else self.trade_discounts["raw_left"]),
-                     (right_pid, self.trade_discounts["mfg"] if is_mfg else self.trade_discounts["raw_right"])],
-                    key=lambda x: x[1]
-                )
-                rem = need
-                for npid, uprice in neighbors:
-                    avail = self.pending_offers.get(npid, {}).get(r, 0)
-                    take = min(rem, avail)
-                    if take > 0 and (self.coins - coins_req) >= take * uprice:
-                        paid = take * uprice
-                        self.coins -= paid
-                        rem -= take
-                        self.resources_bought_this_turn.append({"peer_id": npid, "resource": r, "quantity": take, "coins_paid": paid})
-                        self.send_reliable(npid, MSG_RESOURCE_BUY, {
-                            "age": self.current_age, "turn": self.current_turn,
-                            "resource": r, "quantity": take, "coins_paid": paid
-                        })
-                if rem > 0:
-                    return False
-        return self.coins >= coins_req
+        allow_l = left_pid is not None and left_pid not in silent_peers and left_pid not in self.failed_channels
+        allow_r = right_pid is not None and right_pid not in silent_peers and right_pid not in self.failed_channels
+        ok2, _, final_plan = compute_cheapest_trade_plan(
+            own_tab, left_tab, right_tab, coins_req, res_req, own_tab["coins"], allow_left=allow_l, allow_right=allow_r
+        )
+        if not ok2:
+            return False, bool(silent_peers), []
+
+        for side, r, qty, _ in final_plan:
+            npid = side_to_pid[side]
+            if npid is None:
+                return False, bool(silent_peers), []
+            if r not in self.pending_offers.get(npid, {}):
+                if self._query_neighbors([npid], r, qty):
+                    silent_peers.add(npid)
+                    self._open_incident(npid, f"no RESOURCE_OFFER for {r} within T_RESOURCE_TIMEOUT (after one re-send)")
+                    return False, True, []
+
+        bought_rfc, spent = [], 0
+        for side, r, qty, _ in final_plan:
+            npid = side_to_pid[side]
+            avail, price = self.pending_offers.get(npid, {}).get(r, (0, 2))
+            if qty > avail or spent + qty * price + coins_req > own_tab["coins"]:
+                return False, bool(silent_peers), []
+            cost = qty * price
+            spent += cost
+            self.send_reliable(npid, MSG_RESOURCE_BUY, {"resource": r, "qty": qty, "coins": cost})
+            bought_rfc.append({"from_seat": self.seating_order.index(npid), "resource": r, "qty": qty})
+        return True, bool(silent_peers), bought_rfc
 
     def _execute_resolve_and_announce(self):
         card = self.chosen_card
@@ -1443,8 +1526,10 @@ class Peer7WDNode:
         if action == "BUILD":
             coins_req, res_req = parse_card_cost(card["cost"])
             is_chained = verify_chaining(card, self.built_cards)
-            if not is_chained and not self._acquire_missing_resources(res_req, coins_req):
-                action = "DISCARD"
+            if not (is_chained or self.chosen_uses_olympia_free):
+                ok, _timed_out, _bought = self._acquire_missing_resources(res_req, coins_req)
+                if not ok:
+                    action = "DISCARD"
 
         announce_payload = {
             "action": action,
