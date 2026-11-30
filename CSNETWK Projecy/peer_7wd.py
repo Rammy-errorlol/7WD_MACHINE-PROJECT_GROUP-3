@@ -128,6 +128,9 @@ class Peer7WDNode:
         self.lobby_roster: Dict[str, dict] = {}
         self.last_roster_change = time.time()
         self.seeking_start_time = time.time()
+        self.last_vote_sent_time = 0.0
+        self.forced_vote_sent = False
+        self.forced_vote_deadline: Optional[float] = None
         self.lobby_closed = False
         self.collected_start_acks: Set[str] = set()
 
@@ -359,6 +362,15 @@ class Peer7WDNode:
         print(f"\n[!] RAISING ERROR {code}: {detail}")
         self.broadcast_mesh(MSG_ERROR, payload)
 
+    def _close_lobby_socket(self):
+        sock = self.lobby_sock
+        self.lobby_sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
     def leave_lobby(self):
         if self.lobby_closed:
             return
@@ -368,9 +380,10 @@ class Peer7WDNode:
         targets = [("<broadcast>", self.lobby_port), ("127.0.0.1", self.lobby_port)]
         for info in list(self.lobby_roster.values()):
             targets.append((info["host"], info["port"]))
+        sock = self.lobby_sock or self.game_sock
         for dest in targets:
             try:
-                self.lobby_sock.sendto(raw, dest)
+                sock.sendto(raw, dest)
             except Exception:
                 pass
 
@@ -794,33 +807,43 @@ class Peer7WDNode:
 
             time.sleep(0.015)
 
+    def _send_lobby_broadcast(self, raw: bytes):
+        sock = self.lobby_sock or self.game_sock
+        for dest in (("<broadcast>", self.lobby_port), ("127.0.0.1", self.lobby_port)):
+            try:
+                sock.sendto(raw, dest)
+            except Exception:
+                pass
+        for info in list(self.lobby_roster.values()):
+            try:
+                self.game_sock.sendto(raw, (info["host"], info["port"]))
+            except Exception:
+                pass
+        for s_addr in list(self.spectator_addrs):
+            try:
+                self.game_sock.sendto(raw, s_addr)
+            except Exception:
+                pass
+        for target_port in range(9001, 9008):
+            if target_port != self.game_port:
+                try:
+                    self.game_sock.sendto(raw, ("127.0.0.1", target_port))
+                except Exception:
+                    pass
+
     def _lobby_gossip_daemon(self):
-        while self.running:
+        while self.running and not self.lobby_closed and self.state == "LOBBY_SEARCHING":
             payload = {
                 "lobby_peer_id": self.lobby_peer_id,
                 "display_name": self.display_name,
                 "host": self.host,
                 "port": self.game_port,
-                "spectator": self.spectator
             }
+            if self.spectator:
+                payload["spectator"] = True
             raw = self.pack_packet(MSG_LOBBY_PRESENCE, payload, seq=0, ack=0)
             self.log("SENT", ("<broadcast>", self.lobby_port), MSG_LOBBY_PRESENCE, 0, 0, 0, payload)
-
-            try:
-                self.lobby_sock.sendto(raw, ("<broadcast>", self.lobby_port))
-            except Exception:
-                pass
-            try:
-                self.lobby_sock.sendto(raw, ("127.0.0.1", self.lobby_port))
-            except Exception:
-                pass
-
-            for target_port in (9001, 9002, 9003, 9004, 9005):
-                if target_port != self.game_port:
-                    try:
-                        self.game_sock.sendto(raw, ("127.0.0.1", target_port))
-                    except Exception:
-                        pass
+            self._send_lobby_broadcast(raw)
 
             now = time.time()
             with self.state_lock:
@@ -828,35 +851,59 @@ class Peer7WDNode:
                 for lpid in stale:
                     del self.lobby_roster[lpid]
                     self.last_roster_change = now
+                    self.collected_start_acks.clear()
 
             if not self.spectator and not self.lobby_closed:
-                player_roster_count = sum(1 for info in self.lobby_roster.values() if not info.get("spectator", False)) + 1
-                if MIN_PLAYERS <= player_roster_count <= MAX_PLAYERS:
-                    if (now - self.last_roster_change >= T_LOBBY_QUIET) or (now - self.seeking_start_time >= T_LOBBY_TIMEOUT):
+                other_players = sum(1 for info in self.lobby_roster.values() if not info.get("spectator", False))
+                player_roster_count = other_players + 1
+                if other_players >= MAX_PLAYERS:
+                    print(f"[!] Room '{self.room_code}' already has {MAX_PLAYERS} players (RFC 7.4). Returning to IDLE.")
+                    self.leave_lobby()
+                    self.state = "IDLE"
+                    self._close_lobby_socket()
+                    return
+                if self.forced_vote_sent:
+                    if self.forced_vote_deadline is not None and now >= self.forced_vote_deadline:
+                        print("[!] Lobby failed to agree after forced final vote (T_LOBBY_TIMEOUT). Returning to IDLE.")
+                        self.leave_lobby()
+                        self.state = "IDLE"
+                        self._close_lobby_socket()
+                        return
+                elif now - self.seeking_start_time >= T_LOBBY_TIMEOUT:
+                    if MIN_PLAYERS <= player_roster_count <= MAX_PLAYERS:
+                        self.forced_vote_sent = True
+                        self.forced_vote_deadline = now + max(T_LOBBY_QUIET * 2.0, 6.0)
+                        self._propose_lobby_start()
+                    else:
+                        print(f"[!] T_LOBBY_TIMEOUT reached with {player_roster_count} player(s) (< {MIN_PLAYERS}). Leaving lobby -> IDLE.")
+                        self.leave_lobby()
+                        self.state = "IDLE"
+                        self._close_lobby_socket()
+                        return
+                elif MIN_PLAYERS <= player_roster_count <= MAX_PLAYERS:
+                    if now - self.last_roster_change >= T_LOBBY_QUIET and now - self.last_vote_sent_time >= T_LOBBY_QUIET:
                         self._propose_lobby_start()
 
             time.sleep(T_LOBBY_ANNOUNCE_INTERVAL)
 
     def _propose_lobby_start(self):
-        player_lpids = [lpid for lpid, info in self.lobby_roster.items() if not info.get("spectator", False)]
-        player_lpids.append(self.lobby_peer_id)
-        sorted_participants = sorted(player_lpids)
+        with self.state_lock:
+            player_lpids = [lpid for lpid, info in self.lobby_roster.items() if not info.get("spectator", False)]
+            player_lpids.append(self.lobby_peer_id)
+            sorted_participants = sorted(player_lpids)
+            self.last_vote_sent_time = time.time()
+            self.collected_start_acks.add(self.lobby_peer_id)
 
         payload = {"participants": sorted_participants}
         raw = self.pack_packet(MSG_LOBBY_START_VOTE, payload)
         self.log("SENT", ("<broadcast>", self.lobby_port), MSG_LOBBY_START_VOTE, 0, 0, 0, payload)
+        self._send_lobby_broadcast(raw)
 
-        targets = [("<broadcast>", self.lobby_port), ("127.0.0.1", self.lobby_port)]
-        for info in self.lobby_roster.values():
-            targets.append((info["host"], info["port"]))
-        for s_addr in self.spectator_addrs:
-            targets.append(s_addr)
-
-        for dest in targets:
-            try:
-                self.game_sock.sendto(raw, dest)
-            except Exception:
-                pass
+        p_hash = sha256_hex(json.dumps(sorted_participants, separators=(",", ":")).encode("utf-8"))
+        ack_payload = {"lobby_peer_id": self.lobby_peer_id, "participants_hash": p_hash}
+        ack_pkt = self.pack_packet(MSG_LOBBY_START_ACK, ack_payload)
+        self.log("SENT", ("<broadcast>", self.lobby_port), MSG_LOBBY_START_ACK, 0, 0, 0, ack_payload)
+        self._send_lobby_broadcast(ack_pkt)
 
     def _handle_presence_packet(self, payload: dict, addr: Tuple[str, int]):
         lpid = payload.get("lobby_peer_id")
@@ -880,11 +927,11 @@ class Peer7WDNode:
                             "turn": self.current_turn
                         }
                         self.send_unreliable(spec_tuple, MSG_SPECTATOR_SYNC, sync_data)
-            else:
+            elif not self.lobby_closed and self.state == "LOBBY_SEARCHING":
                 if lpid not in self.lobby_roster:
                     self.last_roster_change = time.time()
-                    if not self.lobby_closed:
-                        print(f"[*] Discovered Player: '{payload['display_name']}' ({payload['host']}:{payload['port']})")
+                    self.collected_start_acks.clear()
+                    print(f"[*] Discovered Player: '{payload['display_name']}' ({payload['host']}:{payload['port']})")
                 self.lobby_roster[lpid] = {
                     "display_name": payload["display_name"],
                     "host": payload["host"],
@@ -903,70 +950,70 @@ class Peer7WDNode:
                 if lpid and lpid in self.lobby_roster:
                     del self.lobby_roster[lpid]
                     self.last_roster_change = time.time()
+                    self.collected_start_acks.clear()
 
-        elif opcode == MSG_LOBBY_START_VOTE and not self.lobby_closed:
+        elif opcode == MSG_LOBBY_START_VOTE and not self.lobby_closed and self.state == "LOBBY_SEARCHING":
             proposed = payload.get("participants", [])
             if self.spectator:
                 self._finalize_lobby_and_start(proposed)
                 return
 
-            player_lpids = [lpid for lpid, info in self.lobby_roster.items() if not info.get("spectator", False)]
-            player_lpids.append(self.lobby_peer_id)
-            my_full_roster = sorted(player_lpids)
+            with self.state_lock:
+                player_lpids = [lpid for lpid, info in self.lobby_roster.items() if not info.get("spectator", False)]
+                player_lpids.append(self.lobby_peer_id)
+                my_full_roster = sorted(player_lpids)
+                matches = (proposed == my_full_roster and MIN_PLAYERS <= len(my_full_roster) <= MAX_PLAYERS)
+                if matches:
+                    self.collected_start_acks.add(self.lobby_peer_id)
+                    ready = len(self.collected_start_acks) >= len(my_full_roster)
+                else:
+                    ready = False
 
-            if proposed == my_full_roster:
-                p_hash = sha256_hex(json.dumps(proposed).encode("utf-8"))
+            if matches:
+                p_hash = sha256_hex(json.dumps(proposed, separators=(",", ":")).encode("utf-8"))
                 ack_payload = {
                     "lobby_peer_id": self.lobby_peer_id,
                     "participants_hash": p_hash
                 }
                 ack_pkt = self.pack_packet(MSG_LOBBY_START_ACK, ack_payload)
                 self.log("SENT", ("<broadcast>", self.lobby_port), MSG_LOBBY_START_ACK, 0, 0, 0, ack_payload)
-
-                targets = [("<broadcast>", self.lobby_port), ("127.0.0.1", self.lobby_port)]
-                for info in self.lobby_roster.values():
-                    targets.append((info["host"], info["port"]))
-                for s_addr in self.spectator_addrs:
-                    targets.append(s_addr)
-
-                for dest in targets:
-                    try:
-                        self.game_sock.sendto(ack_pkt, dest)
-                    except Exception:
-                        pass
-
-                self.collected_start_acks.add(self.lobby_peer_id)
-                if len(self.collected_start_acks) >= len(my_full_roster):
+                self._send_lobby_broadcast(ack_pkt)
+                if ready:
                     self._finalize_lobby_and_start(my_full_roster)
 
-        elif opcode == MSG_LOBBY_START_ACK and not self.lobby_closed:
+        elif opcode == MSG_LOBBY_START_ACK and not self.lobby_closed and self.state == "LOBBY_SEARCHING":
             if self.spectator:
                 return
-            player_lpids = [lpid for lpid, info in self.lobby_roster.items() if not info.get("spectator", False)]
-            player_lpids.append(self.lobby_peer_id)
-            my_full_roster = sorted(player_lpids)
-            expected_hash = sha256_hex(json.dumps(my_full_roster).encode("utf-8"))
+            ready = False
+            with self.state_lock:
+                player_lpids = [lpid for lpid, info in self.lobby_roster.items() if not info.get("spectator", False)]
+                player_lpids.append(self.lobby_peer_id)
+                my_full_roster = sorted(player_lpids)
+                expected_hash = sha256_hex(json.dumps(my_full_roster, separators=(",", ":")).encode("utf-8"))
+                alt_hash = sha256_hex(json.dumps(my_full_roster).encode("utf-8"))
 
-            if payload.get("participants_hash") == expected_hash:
-                ack_sender_lpid = payload.get("lobby_peer_id")
-                if ack_sender_lpid:
-                    self.collected_start_acks.add(ack_sender_lpid)
-                else:
-                    self.collected_start_acks.add(addr[0] + ":" + str(addr[1]))
-
-                if len(self.collected_start_acks) >= len(my_full_roster):
-                    self._finalize_lobby_and_start(my_full_roster)
+                if payload.get("participants_hash") in (expected_hash, alt_hash):
+                    ack_sender_lpid = payload.get("lobby_peer_id")
+                    if ack_sender_lpid and ack_sender_lpid in my_full_roster:
+                        self.collected_start_acks.add(ack_sender_lpid)
+                    elif not ack_sender_lpid:
+                        self.collected_start_acks.add(addr[0] + ":" + str(addr[1]))
+                    ready = len(self.collected_start_acks) >= len(my_full_roster)
+            if ready:
+                self._finalize_lobby_and_start(my_full_roster)
 
     def _lobby_listener(self):
-        while self.running:
+        while self.running and self.lobby_sock is not None:
             try:
                 data, addr = self.lobby_sock.recvfrom(65535)
                 opcode, flags, sender_pid, sess_id, plen, seq, ack, payload = self.unpack_packet(data)
-                if sess_id != self.session_id:
+                if sess_id != self.session_id or opcode not in LOBBY_OPCODES:
                     continue
                 if not (opcode == MSG_LOBBY_PRESENCE and payload.get("lobby_peer_id") == self.lobby_peer_id):
                     self.log("RECV", addr, opcode, seq, ack, flags, payload)
                 self._handle_lobby_packet(opcode, payload, addr)
+            except OSError:
+                break
             except Exception:
                 pass
 
@@ -974,6 +1021,7 @@ class Peer7WDNode:
         if self.lobby_closed:
             return
         self.lobby_closed = True
+        self._close_lobby_socket()
 
         for rank, lpid in enumerate(participants, start=1):
             if lpid == self.lobby_peer_id and not self.spectator:
@@ -1851,9 +1899,15 @@ def main():
             elif cmd == "trade" and not node.spectator and len(parts) > 2:
                 node.trade_resource(parts[1], parts[2])
             elif cmd == "dm" and not node.spectator and len(parts) > 2:
-                node.send_reliable(int(parts[1]), MSG_DIRECT_MESSAGE, {"text": clip_text(parts[2])})
+                if not node.lobby_closed or node.manifest_peer_id == 0xFFFF:
+                    print("[!] Chat is only available after the session starts (RFC 7.12).")
+                else:
+                    node.send_reliable(int(parts[1]), MSG_DIRECT_MESSAGE, {"text": clip_text(parts[2])})
             elif cmd == "msg" and not node.spectator and len(parts) > 1:
-                node.broadcast_mesh(MSG_GROUP_MESSAGE, {"text": clip_text(line.split(" ", 1)[1])})
+                if not node.lobby_closed or node.manifest_peer_id == 0xFFFF:
+                    print("[!] Chat is only available after the session starts (RFC 7.12).")
+                else:
+                    node.broadcast_mesh(MSG_GROUP_MESSAGE, {"text": clip_text(line.split(" ", 1)[1])})
             elif cmd == "ping" and len(parts) > 1:
                 target_pid = int(parts[1])
                 if target_pid in node.manifest:
